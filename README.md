@@ -10,11 +10,11 @@ Local AI for game development on AMD BC-250. **HOT ROD** is OVERLKD Studio’s p
 
 **Development Preview · AMD BC-250 · Vulkan · Linux inference host**
 
-[Start here](#quickstart) · [Benchmarks](#benchmarks) · [Roadmap](#roadmap) · [Credits](THIRD_PARTY.md) · [Discover our games & software](#discover-our-games--software)
+[Start here](#quickstart) · [Benchmarks](#benchmarks) · [Hugging Face evaluation](https://huggingface.co/spaces/overlkd/hot-rod-development-preview) · [Roadmap](#roadmap) · [Credits](THIRD_PARTY.md) · [Discover our games & software](#discover-our-games--software)
 
 ## Quickstart
 
-[Download the benchmark kit](hot-rod-benchmark-kit.zip) or [browse its files](benchmark-kit/README.md). It contains a reviewed table of measured decode runs and the tool that calculates the comparison below. Python 3.10+ and its standard library are enough. Unzip the kit, open a terminal in its folder, and run:
+[Download the benchmark kit](https://github.com/ronnyplayplace-bot/overlkd-hot-rod/raw/main/hot-rod-benchmark-kit.zip) or [browse its files](benchmark-kit/README.md). It contains a reviewed table of measured decode runs and the tool that calculates the comparison below. Python 3.10+ and its standard library are enough. Unzip the kit, open a terminal in its folder, and run:
 
 ```sh
 python summarize.py runs.csv
@@ -22,7 +22,7 @@ python summarize.py runs.csv
 
 You can check the individual rates, generation-weighted pooled throughput, and paired baseline gain. The kit runs offline on an ordinary computer. Running the engine requires the future runtime, approved weights, a compatible BC-250 Linux host, and working Vulkan drivers.
 
-[Download TraceCheck](hot-rod-tracecheck.zip) or [read its export contract](tracecheck/README.md). It checks token IDs and bitwise scores at committed speculative-window boundaries using your own local exports. Run `python -B test_tracecheck.py` in the extracted folder for the synthetic self-test.
+[Download TraceCheck](https://github.com/ronnyplayplace-bot/overlkd-hot-rod/raw/main/hot-rod-tracecheck.zip) or [read its export contract](tracecheck/README.md). It checks token IDs and bitwise scores at committed speculative-window boundaries using your own local exports. Run `python -B test_tracecheck.py` in the extracted folder for the synthetic self-test.
 
 ## Benchmarks
 

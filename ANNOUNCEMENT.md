@@ -12,7 +12,7 @@ What can a repurposed AMD BC-250 do for local game development? HOT ROD is our a
 
 This preview includes the project roadmap, a small offline benchmark kit, and TraceCheck to compare your own serial and speculative decoding exports. In two short, serial-checked greedy decode runs, the adaptive LAB build delivered **102.53 and 102.47 generated tokens/s** after prefix restore. The workload and scope are documented in the kit and the [LlamaPerf report](https://llamaperf.com/report/3e60e790-ac53-49fc-b172-7d367eeebb0a).
 
-[Read the preview](README.md) · [Download the benchmark kit](hot-rod-benchmark-kit.zip) · [Download TraceCheck](hot-rod-tracecheck.zip) · [Discover our games & software](#discover-our-games--software)
+[Read the preview](README.md) · [Download the benchmark kit](https://github.com/ronnyplayplace-bot/overlkd-hot-rod/raw/main/hot-rod-benchmark-kit.zip) · [Download TraceCheck](https://github.com/ronnyplayplace-bot/overlkd-hot-rod/raw/main/hot-rod-tracecheck.zip) · [Discover our games & software](#discover-our-games--software)
 
 We are working toward a reproducible engine release, a validated Studio quantization, a clean installer and a tested printable enclosure. V1 will follow acceptance of performance and quality milestones.
 
