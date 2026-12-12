@@ -1,0 +1,57 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1240" height="828" viewBox="0 0 1240 828" role="img" aria-labelledby="title description">
+<title id="title">OVERLKD HOT ROD LAB. Qwen4 decode on one BC-250.</title>
+<desc id="description">Median rates for five different code prefixes and a separate copy control. Three timed repeats per workload.</desc>
+<rect width="1240" height="828" fill="#0c1419"/>
+<text x="54" y="52" text-anchor="start" fill="#81e6d3" font-family="Arial, Helvetica, sans-serif" font-size="20" font-weight="700">OVERLKD  /  HOT ROD LAB     +     EXPERIMENTAL</text>
+<text x="1186" y="52" text-anchor="end" fill="#b3c4c9" font-family="Arial, Helvetica, sans-serif" font-size="18" font-weight="700">AMD BC-250    /    16 GB UMA</text>
+<text x="54" y="118" text-anchor="start" fill="#fff7e6" font-family="Arial, Helvetica, sans-serif" font-size="49" font-weight="700">Qwen4 decode across context lengths</text>
+<text x="54" y="163" text-anchor="start" fill="#b3c4c9" font-family="Arial, Helvetica, sans-serif" font-size="22" font-weight="400">35B-A3B  ·  GSQ-RCO Q2_K_XL  ·  Q4_0 K/V  ·  131,072 slots  ·  lookup up to 8  ·  256 new tokens</text>
+<text x="54" y="221" text-anchor="start" fill="#81e6d3" font-family="Arial, Helvetica, sans-serif" font-size="17" font-weight="700">INPUT TOKENS</text>
+<text x="276" y="221" text-anchor="start" fill="#81e6d3" font-family="Arial, Helvetica, sans-serif" font-size="17" font-weight="700">MEDIAN TOKENS / SECOND</text>
+<text x="827" y="221" text-anchor="start" fill="#81e6d3" font-family="Arial, Helvetica, sans-serif" font-size="17" font-weight="700">WINDOWS</text>
+<text x="977" y="221" text-anchor="start" fill="#81e6d3" font-family="Arial, Helvetica, sans-serif" font-size="17" font-weight="700">TOKENS / WINDOW</text>
+<text x="54" y="268" text-anchor="start" fill="#fff7e6" font-family="Arial, Helvetica, sans-serif" font-size="25" font-weight="700">1,024</text>
+<rect x="276" y="247" width="426.00" height="21" rx="4" fill="#20343b"/>
+<rect x="276" y="247" width="166.19" height="21" rx="4" fill="#81e6d3"/>
+<text x="795" y="268" text-anchor="end" fill="#81e6d3" font-family="Arial, Helvetica, sans-serif" font-size="24" font-weight="700">62.42</text>
+<text x="875" y="268" text-anchor="middle" fill="#fff7e6" font-family="Arial, Helvetica, sans-serif" font-size="23" font-weight="400">167</text>
+<text x="1060" y="268" text-anchor="middle" fill="#fff7e6" font-family="Arial, Helvetica, sans-serif" font-size="23" font-weight="400">1.53</text>
+<text x="54" y="327" text-anchor="start" fill="#fff7e6" font-family="Arial, Helvetica, sans-serif" font-size="25" font-weight="700">16,384</text>
+<rect x="276" y="306" width="426.00" height="21" rx="4" fill="#20343b"/>
+<rect x="276" y="306" width="142.04" height="21" rx="4" fill="#81e6d3"/>
+<text x="795" y="327" text-anchor="end" fill="#81e6d3" font-family="Arial, Helvetica, sans-serif" font-size="24" font-weight="700">53.35</text>
+<text x="875" y="327" text-anchor="middle" fill="#fff7e6" font-family="Arial, Helvetica, sans-serif" font-size="23" font-weight="400">154</text>
+<text x="1060" y="327" text-anchor="middle" fill="#fff7e6" font-family="Arial, Helvetica, sans-serif" font-size="23" font-weight="400">1.66</text>
+<text x="54" y="386" text-anchor="start" fill="#fff7e6" font-family="Arial, Helvetica, sans-serif" font-size="25" font-weight="700">32,768</text>
+<rect x="276" y="365" width="426.00" height="21" rx="4" fill="#20343b"/>
+<rect x="276" y="365" width="247.20" height="21" rx="4" fill="#81e6d3"/>
+<text x="795" y="386" text-anchor="end" fill="#81e6d3" font-family="Arial, Helvetica, sans-serif" font-size="24" font-weight="700">92.84</text>
+<text x="875" y="386" text-anchor="middle" fill="#fff7e6" font-family="Arial, Helvetica, sans-serif" font-size="23" font-weight="400">88</text>
+<text x="1060" y="386" text-anchor="middle" fill="#fff7e6" font-family="Arial, Helvetica, sans-serif" font-size="23" font-weight="400">2.91</text>
+<text x="54" y="445" text-anchor="start" fill="#fff7e6" font-family="Arial, Helvetica, sans-serif" font-size="25" font-weight="700">65,536</text>
+<rect x="276" y="424" width="426.00" height="21" rx="4" fill="#20343b"/>
+<rect x="276" y="424" width="154.69" height="21" rx="4" fill="#81e6d3"/>
+<text x="795" y="445" text-anchor="end" fill="#81e6d3" font-family="Arial, Helvetica, sans-serif" font-size="24" font-weight="700">58.10</text>
+<text x="875" y="445" text-anchor="middle" fill="#fff7e6" font-family="Arial, Helvetica, sans-serif" font-size="23" font-weight="400">154</text>
+<text x="1060" y="445" text-anchor="middle" fill="#fff7e6" font-family="Arial, Helvetica, sans-serif" font-size="23" font-weight="400">1.66</text>
+<text x="54" y="504" text-anchor="start" fill="#fff7e6" font-family="Arial, Helvetica, sans-serif" font-size="25" font-weight="700">130,432</text>
+<rect x="276" y="483" width="426.00" height="21" rx="4" fill="#20343b"/>
+<rect x="276" y="483" width="182.04" height="21" rx="4" fill="#81e6d3"/>
+<text x="795" y="504" text-anchor="end" fill="#81e6d3" font-family="Arial, Helvetica, sans-serif" font-size="24" font-weight="700">68.37</text>
+<text x="875" y="504" text-anchor="middle" fill="#fff7e6" font-family="Arial, Helvetica, sans-serif" font-size="23" font-weight="400">87</text>
+<text x="1060" y="504" text-anchor="middle" fill="#fff7e6" font-family="Arial, Helvetica, sans-serif" font-size="23" font-weight="400">2.94</text>
+<rect x="54" y="532" width="1132.00" height="1" rx="4" fill="#42595d"/>
+<text x="54" y="561" text-anchor="start" fill="#ffbc63" font-family="Arial, Helvetica, sans-serif" font-size="17" font-weight="700">COPY CONTROL    /    Deliberately repeated text</text>
+<text x="54" y="606" text-anchor="start" fill="#fff7e6" font-family="Arial, Helvetica, sans-serif" font-size="25" font-weight="700">130,688</text>
+<rect x="276" y="585" width="426.00" height="21" rx="4" fill="#20343b"/>
+<rect x="276" y="585" width="373.57" height="21" rx="4" fill="#ffbc63"/>
+<text x="795" y="606" text-anchor="end" fill="#ffbc63" font-family="Arial, Helvetica, sans-serif" font-size="24" font-weight="700">140.31</text>
+<text x="875" y="606" text-anchor="middle" fill="#fff7e6" font-family="Arial, Helvetica, sans-serif" font-size="23" font-weight="400">32</text>
+<text x="1060" y="606" text-anchor="middle" fill="#fff7e6" font-family="Arial, Helvetica, sans-serif" font-size="23" font-weight="400">8.00</text>
+<text x="54" y="669" text-anchor="start" fill="#b3c4c9" font-family="Arial, Helvetica, sans-serif" font-size="20" font-weight="400">Three timed repeats after restore. Each code prefix ends at a different position in the same source file.</text>
+<text x="54" y="700" text-anchor="start" fill="#b3c4c9" font-family="Arial, Helvetica, sans-serif" font-size="20" font-weight="400">The copy control favors lookup. Timing excludes prefill, loading, restore and separate correctness checks.</text>
+<text x="54" y="731" text-anchor="start" fill="#b3c4c9" font-family="Arial, Helvetica, sans-serif" font-size="20" font-weight="400">Serial comparison covered every emitted token and the final target scores of each verification window.</text>
+<rect x="54" y="759" width="1132.00" height="1" rx="4" fill="#42595d"/>
+<text x="54" y="797" text-anchor="start" fill="#81e6d3" font-family="Arial, Helvetica, sans-serif" font-size="21" font-weight="700">Follow OVERLKD Studio on Steam</text>
+<text x="1186" y="797" text-anchor="end" fill="#fff7e6" font-family="Arial, Helvetica, sans-serif" font-size="20" font-weight="400">store.steampowered.com/publisher/overlkd</text>
+</svg>

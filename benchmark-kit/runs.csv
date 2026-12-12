@@ -1,0 +1,7 @@
+arm,measurement_order,generated_tokens,verification_steps,width4_steps,serial_logit_rows,decode_tps
+fixed-3,1,128,45,0,128,94.36399
+fixed-4,2,128,37,36,128,100.68448
+adaptive,3,128,37,31,128,102.53385
+adaptive,4,128,37,31,128,102.47429
+fixed-4,5,128,37,36,128,100.63647
+fixed-3,6,128,45,0,128,94.40432
