@@ -8,9 +8,34 @@
 
 Local AI for game development on AMD BC-250. **HOT ROD** is OVERLKD Studio’s project to make repurposed hardware useful for everyday coding, rapid prototyping, and iteration. It combines a Vulkan inference engine, local clients, and an enclosure designed around the board.
 
-**Development Preview · AMD BC-250 · Vulkan · Linux inference host**
+**v1.0.0-preview · engine source + HOTROD-CODER v1 model · AMD BC-250 · Vulkan · Linux**
 
-[Start here](#quickstart) · [Benchmarks](#benchmarks) · [Hugging Face evaluation](https://huggingface.co/spaces/overlkd/hot-rod-development-preview) · [Roadmap](#roadmap) · [Credits](THIRD_PARTY.md) · [Discover our games & software](#discover-our-games--software)
+[Install](INSTALL.md) · [Engine](#engine-and-model) · [Benchmark kit](#quickstart) · [Benchmarks](#benchmarks) · [Hugging Face evaluation](https://huggingface.co/spaces/overlkd/hot-rod-development-preview) · [Roadmap](#roadmap) · [Credits](THIRD_PARTY.md) · [Discover our games & software](#discover-our-games--software)
+
+## Engine and model
+
+The HOT ROD engine is public: [`engine/`](engine/) holds the complete source of
+the engine we run every day, a fork of [PreonStar](https://github.com/Trecto34/PreonStar)
+(MIT) tuned for one AMD BC-250. The matching model,
+[**HOTROD-CODER v1 (BCQ)**](https://huggingface.co/overlkd/HOTROD-CODER-v1-BCQ),
+is on Hugging Face. Check the requirements in [INSTALL.md](INSTALL.md) before
+you download its 25 GB.
+
+```sh
+git clone https://github.com/ronnyplayplace-bot/overlkd-hot-rod.git
+cd overlkd-hot-rod/engine && make -j8 p36-server
+hf download overlkd/HOTROD-CODER-v1-BCQ --local-dir ~/models/HOTROD-CODER-v1-BCQ
+P36_BCQ_FIT=1 HR_COPYRUN=1 P36_PF2K=dqxp MALLOC_ARENA_MAX=2 MALLOC_TRIM_THRESHOLD_=131072 \
+./p36-server --vulkan -m ~/models/HOTROD-CODER-v1-BCQ --host 127.0.0.1 --port 8000 \
+  --ctx 65536 -ctk q8_0 -ctv q4_0 --prefill-chunk 512 -t 8 \
+  --mtp-draft 5 --mtp-margin 1.0 --lookup-k 0
+```
+
+That starts an OpenAI-compatible server with 64K context on port 8000. On our
+BC-250, new code decodes at about 120–150 t/s (103 t/s with 60K of context),
+and file rewrites reach 340 t/s with copy acceleration. Profiles, switches,
+measurement conditions and limits: [engine/HOTROD.md](engine/HOTROD.md).
+Changes: [CHANGELOG.md](CHANGELOG.md).
 
 ## Quickstart
 
@@ -20,7 +45,7 @@ Local AI for game development on AMD BC-250. **HOT ROD** is OVERLKD Studio’s p
 python summarize.py runs.csv
 ```
 
-You can check the individual rates, generation-weighted pooled throughput, and paired baseline gain. The kit runs offline on an ordinary computer. Running the engine requires the future runtime, approved weights, a compatible BC-250 Linux host, and working Vulkan drivers.
+You can check the individual rates, generation-weighted pooled throughput, and paired baseline gain. The kit runs offline on an ordinary computer. Running the engine requires a BC-250 Linux host with working Vulkan drivers; see [INSTALL.md](INSTALL.md).
 
 [Download TraceCheck](https://github.com/ronnyplayplace-bot/overlkd-hot-rod/raw/main/hot-rod-tracecheck.zip) or [read its export contract](tracecheck/README.md). It checks token IDs and bitwise scores at committed speculative-window boundaries using your own local exports. Run `python -B test_tracecheck.py` in the extracted folder for the synthetic self-test.
 
@@ -34,7 +59,7 @@ You can check the individual rates, generation-weighted pooled throughput, and p
 | Fixed width 4 | 100.68 / 100.64 | 37 each | 36 / 36 |
 | Adaptive width 3–4 | **102.53 / 102.47** | 37 each | 31 / 31 |
 
-The adaptive path was **8.60% faster** than fixed width 3 by pooled decode time. Separate correctness passes matched every output token and all 128 target logit rows per run against the local serial reference. Minimum reported host-available memory across the trial was 1,563 MiB. This adaptive MTP configuration was tested on one short greedy workload. Its full-context throughput and behavior with sampling, reasoning and other coding tasks still need evaluation. The exact runtime and test prefix are outside this preview. See [measurement scope and validation](benchmark-kit/README.md) and [the published LlamaPerf report](https://llamaperf.com/report/3e60e790-ac53-49fc-b172-7d367eeebb0a).
+The adaptive path was **8.60% faster** than fixed width 3 by pooled decode time. Separate correctness passes matched every output token and all 128 target logit rows per run against the local serial reference. Minimum reported host-available memory across the trial was 1,563 MiB. This adaptive MTP configuration was tested on one short greedy workload. Its full-context throughput and behavior with sampling, reasoning and other coding tasks still need evaluation. These LAB runs used an earlier engine line with a GGUF model; their exact runtime and test prefix are not part of this repository. See [measurement scope and validation](benchmark-kit/README.md) and [the published LlamaPerf report](https://llamaperf.com/report/3e60e790-ac53-49fc-b172-7d367eeebb0a).
 
 ### Fork20 context sweep · latest LAB rerun
 
@@ -87,11 +112,11 @@ These reports document separate model and workload configurations. See the indiv
 | **LAB** | Adaptive MTP widths have serial-equivalence evidence on a narrow workload. Long-context allocation, separate API and client checks, and broader independent quality checks are ongoing. |
 | **V1** | Deliver the complete reproducible engine and local tooling, a Studio quantization with documented lineage and independent validation, a clean installer with rollback, and a physically fit-tested printable enclosure with validated cooling. Qualify agreed throughput, latency, context, memory and quality milestones on representative workloads. |
 
-The Development Preview includes the benchmark kit, TraceCheck, methodology, roadmap and attribution. Runtime code, installers, weights and enclosure files are V1 candidates. Their release depends on reproducibility, independent testing, and component-level rights clearance.
+This repository includes the engine source, the benchmark kit, TraceCheck, methodology, roadmap and attribution; the HOTROD-CODER v1 weights are on Hugging Face. The installer, our request router and agent tooling, and the enclosure files are V1 candidates. Their release depends on reproducibility, independent testing, and component-level rights clearance.
 
 ## Credits and terms
 
-HOT ROD is developed by OVERLKD Studio. The engine research builds on Ninnix and q36 contributors, Qwen publishes the base model family, and ISTA-DASLab and Unsloth publish related GGUF conversions. See [third-party credits and scope](THIRD_PARTY.md).
+HOT ROD is developed by OVERLKD Studio. The engine is a fork of PreonStar by Trecto (MIT), which builds on q36 by Ninnix. Qwen publishes the base model family, and ISTA-DASLab and Unsloth publish related GGUF conversions. See [third-party credits and scope](THIRD_PARTY.md).
 
 ## Discover Our Games & Software
 
