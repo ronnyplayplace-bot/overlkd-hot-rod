@@ -17,7 +17,7 @@ current Mesa should behave the same.
 | OS | Linux with Mesa RADV (we use CachyOS, Mesa 26.3, kernel 7.3) |
 | Disk | 25.1 GB for the model, best on NVMe. The model reads a 10.9 GB n-gram table from disk during decoding, so USB storage is slower. |
 | Memory | The 64K profile leaves about 1 GB of host memory free at 60K filled context. Close large programs (browsers, desktop effects) on the board itself. |
-| Board setup | 512 MB UMA split and a running GPU governor, as described in [`engine/docs/hardware/bc250.md`](engine/docs/hardware/bc250.md) (PreonStar's BC-250 reference). Without the governor the GPU stays at low clocks and everything is 20–28 % slower. |
+| Board setup | Tested with the board's 8 GB VRAM / 8 GB system split and the kernel parameter `ttm.pages_limit=1572864`; the 512 MB UMA setup described in PreonStar's BC-250 reference ([`engine/docs/hardware/bc250.md`](engine/docs/hardware/bc250.md)) is what upstream recommends and was not tested by us with this model. With this split the system keeps only about 7.7 GB of RAM: run no memory-hungry programs next to the server (on our board a single 1.8 GB process pushed it into memory shortage). A running GPU governor is required, as described in the same reference. Without the governor the GPU stays at low clocks and everything is 20–28 % slower. |
 
 We do not give clock or voltage advice. Our measurements used the community
 governor with the GPU at up to 2,000 MHz; see the PreonStar hardware notes

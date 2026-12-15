@@ -41,6 +41,11 @@ Memory (BC-250, host `MemAvailable` minimum while serving): 32K ≈ 1.24 GB,
 30 are linear attention with constant-size state). More than ~64K without banks
 does not fit.
 
+All numbers come from a BC-250 with the 8 GB VRAM / 8 GB system split and the
+kernel parameter `ttm.pages_limit=1572864`. The system then keeps only about
+7.7 GB of RAM, so run no memory-hungry programs next to the server. The 512 MB
+UMA setup that upstream recommends was not tested by us with this model.
+
 ## Environment variables
 
 Defaults are "off" unless stated. Recommended values are what the HOT ROD
