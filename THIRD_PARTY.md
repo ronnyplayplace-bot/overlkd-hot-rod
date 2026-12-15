@@ -16,7 +16,7 @@ OVERLKD Studio develops HOT ROD. The HOT ROD engine in [`engine/`](engine/) is a
 | Evaluation cases from MMLU-Pro, OlympiadBench, LiveBench (Apache-2.0), NIST Juliet (CC0-1.0), MMLU-ProX (MIT) | `engine/p36_eval_cases.c` (upstream, unchanged) | as listed | [`engine/EVAL_DATA.md`](engine/EVAL_DATA.md) |
 | Vulkan headers v1.4.363 (The Khronos Group) | `engine/third_party/vulkan-headers/` | Apache-2.0 OR MIT | [`LICENSE.md`](engine/third_party/vulkan-headers/LICENSE.md), [`LICENSES/`](engine/third_party/vulkan-headers/LICENSES/) |
 
-Build tools that are not part of this repository: a C compiler, GNU make, glslang and shaderc. The model weights are not in this repository; [HOTROD-CODER v1 (BCQ)](https://huggingface.co/overlkd/HOTROD-CODER-v1-BCQ) on Hugging Face carries its own license (Apache-2.0, from Qwen4-35B-A3B) and notices.
+Build tools that are not part of this repository: a C compiler, GNU make, glslang and shaderc. The model weights are not in this repository; [HOTROD-CODER v2 (BCQ)](https://huggingface.co/overlkd/HOTROD-CODER-v2-BCQ) and [v1](https://huggingface.co/overlkd/HOTROD-CODER-v1-BCQ) on Hugging Face carry their own license (Apache-2.0, from Qwen4-35B-A3B) and notices.
 
 ## Kits
 

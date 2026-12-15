@@ -8,7 +8,7 @@
 
 Local AI for game development on AMD BC-250. **HOT ROD** is OVERLKD Studio’s project to make repurposed hardware useful for everyday coding, rapid prototyping, and iteration. It combines a Vulkan inference engine, local clients, and an enclosure designed around the board.
 
-**v1.0.0-preview · engine source + HOTROD-CODER v1 model · AMD BC-250 · Vulkan · Linux**
+**v1.1.0 · engine source + HOTROD-CODER v2 model · AMD BC-250 · Vulkan · Linux**
 
 [Install](INSTALL.md) · [Engine](#engine-and-model) · [Benchmark kit](#quickstart) · [Benchmarks](#benchmarks) · [Hugging Face evaluation](https://huggingface.co/spaces/overlkd/hot-rod-development-preview) · [Roadmap](#roadmap) · [Credits](THIRD_PARTY.md) · [Discover our games & software](#discover-our-games--software)
 
@@ -16,26 +16,35 @@ Local AI for game development on AMD BC-250. **HOT ROD** is OVERLKD Studio’s p
 
 The HOT ROD engine is public: [`engine/`](engine/) holds the complete source of
 the engine we run every day, a fork of [PreonStar](https://github.com/Trecto34/PreonStar)
-(MIT) tuned for one AMD BC-250. The matching model,
-[**HOTROD-CODER v1 (BCQ)**](https://huggingface.co/overlkd/HOTROD-CODER-v1-BCQ),
-is on Hugging Face. Check the requirements in [INSTALL.md](INSTALL.md) before
-you download its 25 GB.
+(MIT) tuned for one AMD BC-250. The recommended model,
+[**HOTROD-CODER v2 (BCQ)**](https://huggingface.co/overlkd/HOTROD-CODER-v2-BCQ),
+is on Hugging Face ([v1](https://huggingface.co/overlkd/HOTROD-CODER-v1-BCQ) stays available).
+Check the requirements in [INSTALL.md](INSTALL.md) before you download its 25.1 GB.
 
 ```sh
 git clone https://github.com/ronnyplayplace-bot/overlkd-hot-rod.git
-cd overlkd-hot-rod/engine && make -j8 p36-server
-hf download overlkd/HOTROD-CODER-v1-BCQ --local-dir ~/models/HOTROD-CODER-v1-BCQ
+cd overlkd-hot-rod/engine && git checkout v1.1.0 && make -j8 p36-server
+hf download overlkd/HOTROD-CODER-v2-BCQ --local-dir ~/models/HOTROD-CODER-v2-BCQ
 P36_BCQ_FIT=1 HR_COPYRUN=1 P36_PF2K=dqxp MALLOC_ARENA_MAX=2 MALLOC_TRIM_THRESHOLD_=131072 \
-./p36-server --vulkan -m ~/models/HOTROD-CODER-v1-BCQ --host 127.0.0.1 --port 8000 \
+./p36-server --vulkan -m ~/models/HOTROD-CODER-v2-BCQ --host 127.0.0.1 --port 8000 \
   --ctx 65536 -ctk q8_0 -ctv q4_0 --prefill-chunk 512 -t 8 \
   --mtp-draft 5 --mtp-margin 1.0 --lookup-k 0
 ```
 
 That starts an OpenAI-compatible server with 64K context on port 8000. On our
-BC-250, new code decodes at about 120–150 t/s (103 t/s with 60K of context),
-and file rewrites reach 340 t/s with copy acceleration. Profiles, switches,
-measurement conditions and limits: [engine/HOTROD.md](engine/HOTROD.md).
-Changes: [CHANGELOG.md](CHANGELOG.md).
+BC-250 (GPU clock pinned to 1,850–2,000 MHz), HOTROD-CODER v2 decodes new code at
+about 164 t/s and reads an 8K-token prompt at about 976 t/s. The new everyday
+profile runs contexts up to 128K without moving experts out of memory; with v2,
+quotes from 116K back were exact and short new-code prompts ran at 176.6 t/s. Profiles, switches, measurement conditions and limits:
+[engine/HOTROD.md](engine/HOTROD.md). Changes: [CHANGELOG.md](CHANGELOG.md).
+
+## Supported hardware
+
+| Hardware | Status |
+|---|---|
+| AMD BC-250, Linux, Mesa RADV | Tested (8 GB VRAM / 8 GB system split, `ttm.pages_limit=1572864`) |
+| NVIDIA, Linux, Vulkan | Runs, not optimized (RTX 5090: ~50 t/s with v1) |
+| Windows | Not supported |
 
 ## The case: HOT ROD V5
 
@@ -112,11 +121,11 @@ These reports document separate model and workload configurations. See the indiv
 
 | Track | Status |
 | --- | --- |
-| **STABLE** | R3 is the in-house daily driver on CachyOS. The QUALITY profile uses a 65,536-slot reservation with MTP3. Fully occupied 64K, reboot recovery and sustained workloads still need acceptance. |
+| **STABLE** | v1.1.0 (development release) is our in-house daily driver: everyday 128K profile with KV tiering, bank-free 32K/64K, HOTROD-CODER v2. |
 | **LAB** | Adaptive MTP widths have serial-equivalence evidence on a narrow workload. Long-context allocation, separate API and client checks, and broader independent quality checks are ongoing. |
 | **V1** | Deliver the complete reproducible engine and local tooling, a Studio quantization with documented lineage and independent validation, a clean installer with rollback, and a physically fit-tested printable enclosure with validated cooling. Qualify agreed throughput, latency, context, memory and quality milestones on representative workloads. |
 
-This repository includes the engine source, the benchmark kit, TraceCheck, methodology, roadmap and attribution; the HOTROD-CODER v1 weights are on Hugging Face. The installer, our request router and agent tooling, and the enclosure files are V1 candidates. Their release depends on reproducibility, independent testing, and component-level rights clearance.
+This repository includes the engine source, the benchmark kit, TraceCheck, methodology, roadmap and attribution; the HOTROD-CODER v2 and v1 weights are on Hugging Face. The installer, our request router and agent tooling, and the enclosure files are V1 candidates. Their release depends on reproducibility, independent testing, and component-level rights clearance.
 
 ## Credits and terms
 
