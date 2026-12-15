@@ -1,0 +1,549 @@
+#version 460
+
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#ifdef P36_GU_ROWS
+#extension GL_EXT_control_flow_attributes : require
+#endif
+
+/* Decode IQ2_XXS gate/up/SwiGLU. Identity scheduling gives each workgroup
+ * exactly one routed pair, so no general pair tile lives in registers. */
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer GateWeights { uint16_t gw[]; };
+layout(set = 0, binding = 1) readonly buffer UpWeights { uint16_t uw[]; };
+#ifdef P36_ABLATE_MATH
+#define GW_LOAD(i) (((i) ^ gl_LocalInvocationID.x) & 0xffffu)
+#define UW_LOAD(i) (((i) ^ gl_LocalInvocationID.x) & 0xffffu)
+#else
+#define GW_LOAD(i) uint(gw[i])
+#define UW_LOAD(i) uint(uw[i])
+#endif
+layout(set = 0, binding = 2) readonly buffer X { vec4 xv[]; };
+layout(set = 0, binding = 3) readonly buffer Selected { uint selected[]; };
+layout(set = 0, binding = 4) readonly buffer GateScales { float gate_scales[]; };
+layout(set = 0, binding = 5) readonly buffer UpScales { float up_scales[]; };
+layout(set = 0, binding = 6) writeonly buffer Output { float y[]; };
+layout(set = 0, binding = 7) readonly buffer Tables { uint tables[]; };
+
+layout(push_constant) uniform Push {
+    uint mid_dim;
+    uint blocks;
+    uint n_used;
+    uint has_gate_scales;
+    uint has_up_scales;
+    uint pad;
+#if defined(P36_MOE_IQ3XXS) || defined(P36_MOE_IQ3S)
+    uint expert_stride;  /* bytes per expert slot: the streamed slab stride, not this layer's */
+#endif
+} pc;
+
+const uint IQ2_U16 = 33u;
+
+#if defined(P36_MOE_IQ2S) || defined(P36_MOE_MIX_IQ2S_IQ2XXS) || defined(P36_MOE_IQ3XXS) || defined(P36_MOE_IQ3S) || defined(P36_MOE_Q3K)
+/* IQ2_S superblock: [d f16][64 qs][8 qh][8 scales] = 82 bytes; grid values are
+ * unsigned magnitudes (<= 43) with 8 explicit sign bits per 8-element group. */
+const uint IQ2S_BYTES = 82u;
+const uint TAB_IQ2S = 544u;
+
+uint g_u8(uint off) {
+    return (GW_LOAD(off >> 1u) >> (8u * (off & 1u))) & 255u;
+}
+
+uint u_u8(uint off) {
+    return (UW_LOAD(off >> 1u) >> (8u * (off & 1u))) & 255u;
+}
+#endif
+#ifdef P36_MOE_Q3K
+/* Q3_K superblock: [32 hmask][64 qs][12 packed 6-bit scales][d f16] = 110
+ * bytes.  Element n of 256: half = n>>7, j = (n>>5)&3, l = n&31; the 3-bit
+ * value is ((qs[32*half+l] >> 2j) & 3) - (hmask[l] bit (4*half+j) ? 0 : 4)
+ * and each 16-element group carries one scale. */
+const uint Q3K_BYTES = 110u;
+
+uint g_u32(uint off) {
+    return uint(gw[off >> 1u]) | (uint(gw[(off >> 1u) + 1u]) << 16u);
+}
+
+uint u_u32(uint off) {
+    return uint(uw[off >> 1u]) | (uint(uw[(off >> 1u) + 1u]) << 16u);
+}
+
+float q3k_scale(uint slo, uint shi, uint g) {
+    return float(int(((g < 8u ? slo : (slo >> 4u)) & 15u) |
+                     (((shi >> (2u * (g >> 2u))) & 3u) << 4u)) - 32);
+}
+
+/* Four consecutive elements from four qs bytes and four hmask bytes. */
+vec4 q3k_vec(uint q, uint h, uint sh, uint hb) {
+    vec4 r;
+    for (uint z = 0u; z < 4u; z++) {
+        r[z] = float(int((q >> (8u * z + sh)) & 3u) -
+                     (((h >> (8u * z + hb)) & 1u) != 0u ? 0 : 4));
+    }
+    return r;
+}
+#endif
+#ifdef P36_MOE_IQ3S
+/* IQ3_S superblock: [d f16][64 qs][8 qh][32 signs][4 scales] = 110 bytes
+ * (ggml block_iq3_s): 32-element group g32 owns qs[8*g32..], qh[g32], signs[4*g32..]
+ * and one 4-bit scale (low nibble for even g32), magnitude d*(2*nib+1). */
+const uint IQ3S_BYTES = 110u;
+const uint TAB_IQ3S_GRID = 2592u;
+#endif
+#ifdef P36_MOE_IQ3XXS
+const uint IQ3XXS_BYTES = 98u;
+const uint TAB_KSIGNS = 512u;
+const uint TAB_IQ3XXS_GRID = 3104u;
+#endif
+
+shared uint sh_grid[512];
+shared float sh_gate[2];
+shared float sh_up[2];
+
+#ifdef P36_GU_ROWS
+#if !defined(P36_MOE_IQ2S) && !defined(P36_MOE_MIX_IQ2S_IQ2XXS)
+#error "P36_GU_ROWS covers the IQ2_S and IQ2_S/IQ2_XXS builds only"
+#endif
+/* P36_GU_ROWS rows of one routed pair per workgroup: the IQ2_XXS grid fill
+ * into LDS and the lane's 16 activations per block (4 vec4) are paid once
+ * and reused for every row.  Each row's per-lane terms and fma order are the
+ * 1-row main's below, so outputs are bit-identical to it.  Host launches
+ * mid_dim / P36_GU_ROWS workgroups. */
+const uint GR = P36_GU_ROWS;
+shared float sh_gr_gate[2u * P36_GU_ROWS];
+shared float sh_gr_up[2u * P36_GU_ROWS];
+
+void main(void) {
+#ifdef P36_ABLATE_EMPTY
+    return;
+#endif
+    uint tid = gl_LocalInvocationID.x;
+    uint row0 = gl_WorkGroupID.x * GR;
+    uint pair = gl_WorkGroupID.y;
+    uint expert = selected[pair];
+    uint x4 = (pair / pc.n_used) * pc.blocks * 64u;
+    uint itid = tid & 15u;
+    uint ix = tid >> 4u;
+
+#if defined(P36_MOE_MIX_IQ2S_IQ2XXS)
+    for (uint w = tid; w < 512u; w += 64u) sh_grid[w] = tables[w];
+    barrier();
+#endif
+
+    uint ib32 = itid >> 1u;
+    uint qpair = itid & 1u;
+    float gate_acc[GR];
+    float up_acc[GR];
+    [[unroll]] for (uint r = 0u; r < GR; r++) { gate_acc[r] = 0.0; up_acc[r] = 0.0; }
+
+    for (uint i = ix; i < pc.blocks; i += 4u) {
+        uint y4 = (i * 256u + 16u * itid) >> 2u;
+        vec4 a[4] = vec4[4](xv[x4 + y4], xv[x4 + y4 + 1u], xv[x4 + y4 + 2u], xv[x4 + y4 + 3u]);
+        [[unroll]] for (uint r = 0u; r < GR; r++) {
+            uint row = row0 + r;
+#if defined(P36_MOE_MIX_IQ2S_IQ2XXS)
+            uint gbase_bytes = (expert * pc.mid_dim + row) * pc.blocks * IQ2S_BYTES;
+            uint ubase_u16 = (expert * pc.mid_dim + row) * pc.blocks * IQ2_U16;
+            uint gbb = gbase_bytes + i * IQ2S_BYTES;
+            uint ub = ubase_u16 + i * IQ2_U16;
+#ifdef P36_ABLATE_LOADS
+            uint gqh = g_u8(gbb + 66u + ib32);
+            uint gsc = g_u8(gbb + 74u + ib32);
+            uint uq = ub + 1u + 4u * ib32;
+            uint uss = UW_LOAD(uq + 2u) | (UW_LOAD(uq + 3u) << 16u);
+            uint uidx_w = UW_LOAD(uq + qpair);
+            uint gs_l = GW_LOAD(gbb >> 1u) ^ gqh ^ gsc;
+            for (uint l = 0u; l < 2u; l++) {
+                uint p = 2u * qpair + l;
+                gs_l ^= g_u8(gbb + 34u + 4u * ib32 + p) ^ g_u8(gbb + 2u + 4u * ib32 + p);
+            }
+            gate_acc[r] += float(gs_l);
+            up_acc[r] += float(UW_LOAD(ub) ^ uss ^ uidx_w);
+#else
+            float gd = unpackHalf2x16(GW_LOAD(gbb >> 1u)).x;
+            float ud = unpackHalf2x16(UW_LOAD(ub)).x;
+            uint gqh = g_u8(gbb + 66u + ib32);
+            uint gsc = g_u8(gbb + 74u + ib32);
+            uint uq = ub + 1u + 4u * ib32;
+            uint uss = UW_LOAD(uq + 2u) | (UW_LOAD(uq + 3u) << 16u);
+            float udb = ud * 0.25 * (0.5 + float(uss >> 28u));
+            uint uidx_w = UW_LOAD(uq + qpair);
+            for (uint l = 0u; l < 2u; l++) {
+                uint p = 2u * qpair + l;
+                uint gsig = g_u8(gbb + 34u + 4u * ib32 + p);
+                uint gidx = g_u8(gbb + 2u + 4u * ib32 + p) | ((gqh << (8u - 2u * p)) & 0x300u);
+                float gdb = gd * 0.25 * (0.5 + float(p < 2u ? (gsc & 15u) : (gsc >> 4u)));
+                vec4 g0 = vec4(unpack8(tables[TAB_IQ2S + gidx * 2u]));
+                vec4 g1 = vec4(unpack8(tables[TAB_IQ2S + gidx * 2u + 1u]));
+                g0 = mix(g0, -g0, bvec4((gsig & 1u) != 0u, (gsig & 2u) != 0u, (gsig & 4u) != 0u, (gsig & 8u) != 0u));
+                g1 = mix(g1, -g1, bvec4((gsig & 16u) != 0u, (gsig & 32u) != 0u, (gsig & 64u) != 0u, (gsig & 128u) != 0u));
+                uint sbit = 7u * p;
+                uint uqs = (uidx_w >> (8u * l)) & 255u;
+                uint usign = bitfieldExtract(uss, int(sbit), 7);
+                vec4 u0 = vec4(unpack8(sh_grid[uqs * 2u]));
+                vec4 u1 = vec4(unpack8(sh_grid[uqs * 2u + 1u]));
+                u0 = mix(u0, -u0, bvec4((usign & 1u) != 0u, (usign & 2u) != 0u, (usign & 4u) != 0u, (usign & 8u) != 0u));
+                u1 = mix(u1, -u1, bvec4((usign & 16u) != 0u, (usign & 32u) != 0u, (usign & 64u) != 0u, (bitCount(usign) & 1) != 0));
+                vec4 b0 = a[2u * l];
+                vec4 b4 = a[2u * l + 1u];
+                gate_acc[r] = fma(gdb, dot(b0, g0) + dot(b4, g1), gate_acc[r]);
+                up_acc[r] = fma(udb, dot(b0, u0) + dot(b4, u1), up_acc[r]);
+            }
+#endif
+#else
+            uint row_bytes = pc.blocks * IQ2S_BYTES;
+            uint base_bytes = (expert * pc.mid_dim + row) * row_bytes;
+            uint bb = base_bytes + i * IQ2S_BYTES;
+#ifdef P36_ABLATE_LOADS
+            uint gqh = g_u8(bb + 66u + ib32);
+            uint uqh = u_u8(bb + 66u + ib32);
+            uint gsc = g_u8(bb + 74u + ib32);
+            uint usc = u_u8(bb + 74u + ib32);
+            uint gs_l = GW_LOAD(bb >> 1u) ^ gqh ^ gsc;
+            uint us_l = UW_LOAD(bb >> 1u) ^ uqh ^ usc;
+            for (uint l = 0u; l < 2u; l++) {
+                uint p = 2u * qpair + l;
+                gs_l ^= g_u8(bb + 34u + 4u * ib32 + p) ^ g_u8(bb + 2u + 4u * ib32 + p);
+                us_l ^= u_u8(bb + 34u + 4u * ib32 + p) ^ u_u8(bb + 2u + 4u * ib32 + p);
+            }
+            gate_acc[r] += float(gs_l);
+            up_acc[r] += float(us_l);
+#else
+            float gd = unpackHalf2x16(GW_LOAD(bb >> 1u)).x;
+            float ud = unpackHalf2x16(UW_LOAD(bb >> 1u)).x;
+            uint gqh = g_u8(bb + 66u + ib32);
+            uint uqh = u_u8(bb + 66u + ib32);
+            uint gsc = g_u8(bb + 74u + ib32);
+            uint usc = u_u8(bb + 74u + ib32);
+            for (uint l = 0u; l < 2u; l++) {
+                uint p = 2u * qpair + l;
+                uint gsig = g_u8(bb + 34u + 4u * ib32 + p);
+                uint usig = u_u8(bb + 34u + 4u * ib32 + p);
+                uint gidx = g_u8(bb + 2u + 4u * ib32 + p) | ((gqh << (8u - 2u * p)) & 0x300u);
+                uint uidx = u_u8(bb + 2u + 4u * ib32 + p) | ((uqh << (8u - 2u * p)) & 0x300u);
+                float gdb = gd * 0.25 * (0.5 + float(p < 2u ? (gsc & 15u) : (gsc >> 4u)));
+                float udb = ud * 0.25 * (0.5 + float(p < 2u ? (usc & 15u) : (usc >> 4u)));
+                vec4 g0 = vec4(unpack8(tables[TAB_IQ2S + gidx * 2u]));
+                vec4 g1 = vec4(unpack8(tables[TAB_IQ2S + gidx * 2u + 1u]));
+                g0 = mix(g0, -g0, bvec4((gsig & 1u) != 0u, (gsig & 2u) != 0u,
+                                        (gsig & 4u) != 0u, (gsig & 8u) != 0u));
+                g1 = mix(g1, -g1, bvec4((gsig & 16u) != 0u, (gsig & 32u) != 0u,
+                                        (gsig & 64u) != 0u, (gsig & 128u) != 0u));
+                vec4 u0 = vec4(unpack8(tables[TAB_IQ2S + uidx * 2u]));
+                vec4 u1 = vec4(unpack8(tables[TAB_IQ2S + uidx * 2u + 1u]));
+                u0 = mix(u0, -u0, bvec4((usig & 1u) != 0u, (usig & 2u) != 0u,
+                                        (usig & 4u) != 0u, (usig & 8u) != 0u));
+                u1 = mix(u1, -u1, bvec4((usig & 16u) != 0u, (usig & 32u) != 0u,
+                                        (usig & 64u) != 0u, (usig & 128u) != 0u));
+                vec4 b0 = a[2u * l];
+                vec4 b4 = a[2u * l + 1u];
+                gate_acc[r] = fma(gdb, dot(b0, g0) + dot(b4, g1), gate_acc[r]);
+                up_acc[r] = fma(udb, dot(b0, u0) + dot(b4, u1), up_acc[r]);
+            }
+#endif
+#endif
+        }
+    }
+
+    [[unroll]] for (uint r = 0u; r < GR; r++) {
+        gate_acc[r] = subgroupAdd(gate_acc[r]);
+        up_acc[r] = subgroupAdd(up_acc[r]);
+    }
+    if (gl_NumSubgroups > 1u) {
+        if (subgroupElect()) {
+            [[unroll]] for (uint r = 0u; r < GR; r++) {
+                sh_gr_gate[2u * r + gl_SubgroupID] = gate_acc[r];
+                sh_gr_up[2u * r + gl_SubgroupID] = up_acc[r];
+            }
+        }
+        barrier();
+        if (tid == 0u) {
+            [[unroll]] for (uint r = 0u; r < GR; r++) {
+                gate_acc[r] += sh_gr_gate[2u * r + 1u];
+                up_acc[r] += sh_gr_up[2u * r + 1u];
+            }
+        }
+    }
+    if (tid == 0u) {
+        float gs = pc.has_gate_scales != 0u ? gate_scales[expert] : 1.0;
+        float us = pc.has_up_scales != 0u ? up_scales[expert] : 1.0;
+        [[unroll]] for (uint r = 0u; r < GR; r++) {
+            float g = gate_acc[r] * gs;
+            float v = up_acc[r] * us;
+            y[pair * pc.mid_dim + row0 + r] = (g / (1.0f + exp(-g))) * v;
+        }
+    }
+}
+#else
+void main(void) {
+    uint tid = gl_LocalInvocationID.x;
+    uint row = gl_WorkGroupID.x;
+    uint pair = gl_WorkGroupID.y;
+    uint expert = selected[pair];
+    uint x4 = (pair / pc.n_used) * pc.blocks * 64u;
+    uint itid = tid & 15u;
+    uint ix = tid >> 4u;
+
+    for (uint w = tid; w < 512u; w += 64u) sh_grid[w] = tables[w];
+    barrier();
+
+#if defined(P36_MOE_IQ2S)
+    uint row_bytes = pc.blocks * IQ2S_BYTES;
+    uint base_bytes = (expert * pc.mid_dim + row) * row_bytes;
+#elif defined(P36_MOE_MIX_IQ2S_IQ2XXS)
+    uint gbase_bytes = (expert * pc.mid_dim + row) * pc.blocks * IQ2S_BYTES;
+    uint ubase_u16 = (expert * pc.mid_dim + row) * pc.blocks * IQ2_U16;
+#elif defined(P36_MOE_IQ3XXS)
+    uint row_bytes = pc.blocks * IQ3XXS_BYTES;
+    uint base_bytes = expert * pc.expert_stride + row * row_bytes;
+#elif defined(P36_MOE_IQ3S)
+    uint row_bytes = pc.blocks * IQ3S_BYTES;
+    uint base_bytes = expert * pc.expert_stride + row * row_bytes;
+#elif defined(P36_MOE_Q3K)
+    uint row_bytes = pc.blocks * Q3K_BYTES;
+    uint base_bytes = (expert * pc.mid_dim + row) * row_bytes;
+#else
+    uint row_u16 = pc.blocks * IQ2_U16;
+    uint base_u16 = (expert * pc.mid_dim + row) * row_u16;
+#endif
+    uint ib32 = itid >> 1u;
+    uint qpair = itid & 1u;
+    float gate_acc = 0.0;
+    float up_acc = 0.0;
+
+    for (uint i = ix; i < pc.blocks; i += 4u) {
+#if defined(P36_MOE_Q3K)
+        /* A thread owns one 16-element group (itid), so one scale per
+         * thread and 16 consecutive qs/hmask bytes. */
+        uint bb = base_bytes + i * Q3K_BYTES;
+        uint hf = itid >> 3u;
+        uint jj = (itid >> 1u) & 3u;
+        uint lo16 = (itid & 1u) * 16u;
+        uint qsh = 2u * jj;
+        uint hbit = 4u * hf + jj;
+        uint qo = bb + 32u + 32u * hf + lo16;
+        uint ho = bb + lo16;
+        float gd = unpackHalf2x16(uint(gw[(bb + 108u) >> 1u])).x *
+                   q3k_scale(g_u8(bb + 96u + (itid & 7u)), g_u8(bb + 104u + (itid & 3u)), itid);
+        float ud = unpackHalf2x16(uint(uw[(bb + 108u) >> 1u])).x *
+                   q3k_scale(u_u8(bb + 96u + (itid & 7u)), u_u8(bb + 104u + (itid & 3u)), itid);
+        uint y4 = (i * 256u + 16u * itid) >> 2u;
+        for (uint l = 0u; l < 4u; l++) {
+            vec4 gv = q3k_vec(g_u32(qo + 4u * l), g_u32(ho + 4u * l), qsh, hbit);
+            vec4 uv = q3k_vec(u_u32(qo + 4u * l), u_u32(ho + 4u * l), qsh, hbit);
+            vec4 bv = xv[x4 + y4 + l];
+            gate_acc = fma(gd, dot(bv, gv), gate_acc);
+            up_acc = fma(ud, dot(bv, uv), up_acc);
+        }
+#elif defined(P36_MOE_IQ3XXS)
+        uint bb = base_bytes + i * IQ3XXS_BYTES;
+        uint g32 = itid >> 1u;
+        uint half16 = itid & 1u;
+        uint gaux = g_u8(bb + 66u + 4u * g32) |
+                    (g_u8(bb + 67u + 4u * g32) << 8u) |
+                    (g_u8(bb + 68u + 4u * g32) << 16u) |
+                    (g_u8(bb + 69u + 4u * g32) << 24u);
+        uint uaux = u_u8(bb + 66u + 4u * g32) |
+                    (u_u8(bb + 67u + 4u * g32) << 8u) |
+                    (u_u8(bb + 68u + 4u * g32) << 16u) |
+                    (u_u8(bb + 69u + 4u * g32) << 24u);
+        float gd = unpackHalf2x16(uint(gw[bb >> 1u])).x * 0.25 * float(2u * (gaux >> 28u) + 1u);
+        float ud = unpackHalf2x16(uint(uw[bb >> 1u])).x * 0.25 * float(2u * (uaux >> 28u) + 1u);
+        uint y4 = (i * 256u + 16u * itid) >> 2u;
+        for (uint l = 0u; l < 4u; l++) {
+            uint k = 4u * half16 + l;
+            uint gentry = g_u8(bb + 2u + 8u * g32 + k);
+            uint uentry = u_u8(bb + 2u + 8u * g32 + k);
+            uint gsi = (gaux >> (7u * (k >> 1u))) & 127u;
+            uint usi = (uaux >> (7u * (k >> 1u))) & 127u;
+            uint gsign = (tables[TAB_KSIGNS + (gsi >> 2u)] >> (8u * (gsi & 3u))) & 255u;
+            uint usign = (tables[TAB_KSIGNS + (usi >> 2u)] >> (8u * (usi & 3u))) & 255u;
+            vec4 gv = vec4(unpack8(tables[TAB_IQ3XXS_GRID + gentry]));
+            vec4 uv = vec4(unpack8(tables[TAB_IQ3XXS_GRID + uentry]));
+            uint ss = 4u * (k & 1u);
+            gv = mix(gv, -gv, bvec4(((gsign >> (ss + 0u)) & 1u) != 0u,
+                                    ((gsign >> (ss + 1u)) & 1u) != 0u,
+                                    ((gsign >> (ss + 2u)) & 1u) != 0u,
+                                    ((gsign >> (ss + 3u)) & 1u) != 0u));
+            uv = mix(uv, -uv, bvec4(((usign >> (ss + 0u)) & 1u) != 0u,
+                                    ((usign >> (ss + 1u)) & 1u) != 0u,
+                                    ((usign >> (ss + 2u)) & 1u) != 0u,
+                                    ((usign >> (ss + 3u)) & 1u) != 0u));
+            vec4 bv = xv[x4 + y4 + l];
+            gate_acc = fma(gd, dot(bv, gv), gate_acc);
+            up_acc = fma(ud, dot(bv, uv), up_acc);
+        }
+#elif defined(P36_MOE_IQ3S)
+        uint bb = base_bytes + i * IQ3S_BYTES;
+        uint g32 = itid >> 1u;
+        uint half16 = itid & 1u;
+        uint qhg = g_u8(bb + 66u + g32);
+        uint qhu = u_u8(bb + 66u + g32);
+        uint sg = g_u8(bb + 106u + (g32 >> 1u));
+        uint su = u_u8(bb + 106u + (g32 >> 1u));
+        float gd = unpackHalf2x16(uint(gw[bb >> 1u])).x *
+                   float(2u * ((g32 & 1u) != 0u ? (sg >> 4u) : (sg & 15u)) + 1u);
+        float ud = unpackHalf2x16(uint(uw[bb >> 1u])).x *
+                   float(2u * ((g32 & 1u) != 0u ? (su >> 4u) : (su & 15u)) + 1u);
+        uint y4 = (i * 256u + 16u * itid) >> 2u;
+        for (uint l = 0u; l < 4u; l++) {
+            /* vec4 l: sub-group sb (8 elements), first (even l) or second half. */
+            uint sb = 2u * half16 + (l >> 1u);
+            uint qi = 2u * sb + (l & 1u);
+            uint gentry = g_u8(bb + 2u + 8u * g32 + qi) | (((qhg >> qi) & 1u) << 8u);
+            uint uentry = u_u8(bb + 2u + 8u * g32 + qi) | (((qhu >> qi) & 1u) << 8u);
+            uint gsign = g_u8(bb + 74u + 4u * g32 + sb);
+            uint usign = u_u8(bb + 74u + 4u * g32 + sb);
+            vec4 gv = vec4(unpack8(tables[TAB_IQ3S_GRID + gentry]));
+            vec4 uv = vec4(unpack8(tables[TAB_IQ3S_GRID + uentry]));
+            uint ss = 4u * (l & 1u);
+            gv = mix(gv, -gv, bvec4(((gsign >> (ss + 0u)) & 1u) != 0u,
+                                    ((gsign >> (ss + 1u)) & 1u) != 0u,
+                                    ((gsign >> (ss + 2u)) & 1u) != 0u,
+                                    ((gsign >> (ss + 3u)) & 1u) != 0u));
+            uv = mix(uv, -uv, bvec4(((usign >> (ss + 0u)) & 1u) != 0u,
+                                    ((usign >> (ss + 1u)) & 1u) != 0u,
+                                    ((usign >> (ss + 2u)) & 1u) != 0u,
+                                    ((usign >> (ss + 3u)) & 1u) != 0u));
+            vec4 bv = xv[x4 + y4 + l];
+            gate_acc = fma(gd, dot(bv, gv), gate_acc);
+            up_acc = fma(ud, dot(bv, uv), up_acc);
+        }
+#elif defined(P36_MOE_MIX_IQ2S_IQ2XXS)
+        uint gbb = gbase_bytes + i * IQ2S_BYTES;
+        uint ub = ubase_u16 + i * IQ2_U16;
+        float gd = unpackHalf2x16(uint(gw[gbb >> 1u])).x;
+        float ud = unpackHalf2x16(uint(uw[ub])).x;
+        uint gqh = g_u8(gbb + 66u + ib32);
+        uint gsc = g_u8(gbb + 74u + ib32);
+        uint uq = ub + 1u + 4u * ib32;
+        uint uss = uint(uw[uq + 2u]) | (uint(uw[uq + 3u]) << 16u);
+        float udb = ud * 0.25 * (0.5 + float(uss >> 28u));
+        uint uidx_w = uint(uw[uq + qpair]);
+        uint y4 = (i * 256u + 16u * itid) >> 2u;
+        for (uint l = 0u; l < 2u; l++) {
+            uint p = 2u * qpair + l;
+            uint gsig = g_u8(gbb + 34u + 4u * ib32 + p);
+            uint gidx = g_u8(gbb + 2u + 4u * ib32 + p) | ((gqh << (8u - 2u * p)) & 0x300u);
+            float gdb = gd * 0.25 * (0.5 + float(p < 2u ? (gsc & 15u) : (gsc >> 4u)));
+            vec4 g0 = vec4(unpack8(tables[TAB_IQ2S + gidx * 2u]));
+            vec4 g1 = vec4(unpack8(tables[TAB_IQ2S + gidx * 2u + 1u]));
+            g0 = mix(g0, -g0, bvec4((gsig & 1u) != 0u, (gsig & 2u) != 0u, (gsig & 4u) != 0u, (gsig & 8u) != 0u));
+            g1 = mix(g1, -g1, bvec4((gsig & 16u) != 0u, (gsig & 32u) != 0u, (gsig & 64u) != 0u, (gsig & 128u) != 0u));
+            uint sbit = 7u * p;
+            uint uqs = (uidx_w >> (8u * l)) & 255u;
+            uint usign = bitfieldExtract(uss, int(sbit), 7);
+            vec4 u0 = vec4(unpack8(sh_grid[uqs * 2u]));
+            vec4 u1 = vec4(unpack8(sh_grid[uqs * 2u + 1u]));
+            u0 = mix(u0, -u0, bvec4((usign & 1u) != 0u, (usign & 2u) != 0u, (usign & 4u) != 0u, (usign & 8u) != 0u));
+            u1 = mix(u1, -u1, bvec4((usign & 16u) != 0u, (usign & 32u) != 0u, (usign & 64u) != 0u, (bitCount(usign) & 1) != 0));
+            vec4 b0 = xv[x4 + y4 + 2u * l];
+            vec4 b4 = xv[x4 + y4 + 2u * l + 1u];
+            gate_acc = fma(gdb, dot(b0, g0) + dot(b4, g1), gate_acc);
+            up_acc = fma(udb, dot(b0, u0) + dot(b4, u1), up_acc);
+        }
+#elif defined(P36_MOE_IQ2S)
+        uint bb = base_bytes + i * IQ2S_BYTES;
+        float gd = unpackHalf2x16(uint(gw[bb >> 1u])).x;
+        float ud = unpackHalf2x16(uint(uw[bb >> 1u])).x;
+        uint gqh = g_u8(bb + 66u + ib32);
+        uint uqh = u_u8(bb + 66u + ib32);
+        uint gsc = g_u8(bb + 74u + ib32);
+        uint usc = u_u8(bb + 74u + ib32);
+        uint y4 = (i * 256u + 16u * itid) >> 2u;
+
+        for (uint l = 0u; l < 2u; l++) {
+            uint p = 2u * qpair + l;
+            uint gsig = g_u8(bb + 34u + 4u * ib32 + p);
+            uint usig = u_u8(bb + 34u + 4u * ib32 + p);
+            uint gidx = g_u8(bb + 2u + 4u * ib32 + p) | ((gqh << (8u - 2u * p)) & 0x300u);
+            uint uidx = u_u8(bb + 2u + 4u * ib32 + p) | ((uqh << (8u - 2u * p)) & 0x300u);
+            float gdb = gd * 0.25 * (0.5 + float(p < 2u ? (gsc & 15u) : (gsc >> 4u)));
+            float udb = ud * 0.25 * (0.5 + float(p < 2u ? (usc & 15u) : (usc >> 4u)));
+
+            vec4 g0 = vec4(unpack8(tables[TAB_IQ2S + gidx * 2u]));
+            vec4 g1 = vec4(unpack8(tables[TAB_IQ2S + gidx * 2u + 1u]));
+            g0 = mix(g0, -g0, bvec4((gsig & 1u) != 0u, (gsig & 2u) != 0u,
+                                    (gsig & 4u) != 0u, (gsig & 8u) != 0u));
+            g1 = mix(g1, -g1, bvec4((gsig & 16u) != 0u, (gsig & 32u) != 0u,
+                                    (gsig & 64u) != 0u, (gsig & 128u) != 0u));
+
+            vec4 u0 = vec4(unpack8(tables[TAB_IQ2S + uidx * 2u]));
+            vec4 u1 = vec4(unpack8(tables[TAB_IQ2S + uidx * 2u + 1u]));
+            u0 = mix(u0, -u0, bvec4((usig & 1u) != 0u, (usig & 2u) != 0u,
+                                    (usig & 4u) != 0u, (usig & 8u) != 0u));
+            u1 = mix(u1, -u1, bvec4((usig & 16u) != 0u, (usig & 32u) != 0u,
+                                    (usig & 64u) != 0u, (usig & 128u) != 0u));
+
+            vec4 b0 = xv[x4 + y4 + 2u * l];
+            vec4 b4 = xv[x4 + y4 + 2u * l + 1u];
+            gate_acc = fma(gdb, dot(b0, g0) + dot(b4, g1), gate_acc);
+            up_acc = fma(udb, dot(b0, u0) + dot(b4, u1), up_acc);
+        }
+#else
+        uint gb = base_u16 + i * IQ2_U16;
+        float gd = unpackHalf2x16(uint(gw[gb])).x;
+        float ud = unpackHalf2x16(uint(uw[gb])).x;
+        uint gq = gb + 1u + 4u * ib32;
+        uint gss = uint(gw[gq + 2u]) | (uint(gw[gq + 3u]) << 16u);
+        uint uss = uint(uw[gq + 2u]) | (uint(uw[gq + 3u]) << 16u);
+        float gdb = gd * 0.25 * (0.5 + float(gss >> 28u));
+        float udb = ud * 0.25 * (0.5 + float(uss >> 28u));
+        uint gidx_w = uint(gw[gq + qpair]);
+        uint uidx_w = uint(uw[gq + qpair]);
+        uint y4 = (i * 256u + 16u * itid) >> 2u;
+
+        for (uint l = 0u; l < 2u; l++) {
+            uint sbit = 7u * (2u * qpair + l);
+            uint gqs = (gidx_w >> (8u * l)) & 255u;
+            uint gsign = bitfieldExtract(gss, int(sbit), 7);
+            vec4 g0 = vec4(unpack8(sh_grid[gqs * 2u]));
+            vec4 g1 = vec4(unpack8(sh_grid[gqs * 2u + 1u]));
+            g0 = mix(g0, -g0, bvec4((gsign & 1u) != 0u, (gsign & 2u) != 0u,
+                                     (gsign & 4u) != 0u, (gsign & 8u) != 0u));
+            g1 = mix(g1, -g1, bvec4((gsign & 16u) != 0u, (gsign & 32u) != 0u,
+                                     (gsign & 64u) != 0u, (bitCount(gsign) & 1) != 0));
+
+            uint uqs = (uidx_w >> (8u * l)) & 255u;
+            uint usign = bitfieldExtract(uss, int(sbit), 7);
+            vec4 u0 = vec4(unpack8(sh_grid[uqs * 2u]));
+            vec4 u1 = vec4(unpack8(sh_grid[uqs * 2u + 1u]));
+            u0 = mix(u0, -u0, bvec4((usign & 1u) != 0u, (usign & 2u) != 0u,
+                                     (usign & 4u) != 0u, (usign & 8u) != 0u));
+            u1 = mix(u1, -u1, bvec4((usign & 16u) != 0u, (usign & 32u) != 0u,
+                                     (usign & 64u) != 0u, (bitCount(usign) & 1) != 0));
+
+            vec4 b0 = xv[x4 + y4 + 2u * l];
+            vec4 b4 = xv[x4 + y4 + 2u * l + 1u];
+            gate_acc = fma(gdb, dot(b0, g0) + dot(b4, g1), gate_acc);
+            up_acc = fma(udb, dot(b0, u0) + dot(b4, u1), up_acc);
+        }
+#endif
+    }
+
+    gate_acc = subgroupAdd(gate_acc);
+    up_acc = subgroupAdd(up_acc);
+    if (gl_NumSubgroups > 1u) {
+        if (subgroupElect()) {
+            sh_gate[gl_SubgroupID] = gate_acc;
+            sh_up[gl_SubgroupID] = up_acc;
+        }
+        barrier();
+        if (tid == 0u) {
+            gate_acc += sh_gate[1];
+            up_acc += sh_up[1];
+        }
+    }
+    if (tid == 0u) {
+        float g = gate_acc *
+                  (pc.has_gate_scales != 0u ? gate_scales[expert] : 1.0);
+        float v = up_acc *
+                  (pc.has_up_scales != 0u ? up_scales[expert] : 1.0);
+        y[pair * pc.mid_dim + row] = (g / (1.0f + exp(-g))) * v;
+    }
+}
+#endif

@@ -1,0 +1,138 @@
+#version 460
+/* Qwen4 QSA indexer key pooling (4-token blocks -> mean -> RMSNorm -> RoPE(4*b) -> Q8)
+ * + raw tail update + optional indexer Q RMSNorm + RoPE(pos) in a single dispatch.
+ *
+ * Workgroup layout (local_size_x = 128 = IDX_DIM):
+ *   n_new = ((pos0 + n_tok) >> 2) - (pos0 >> 2)
+ *   n_pool_wgs = max(1u, n_new)
+ *   - wg == 0:
+ *       if n_new > 0: reads old kraw_tail[0..3] (for members < pos0) + k_in, pools block b0,
+ *       then saves any remaining incomplete tail [4*b_end, pos0+n_tok) into kraw_tail[p&3].
+ *       if n_new == 0: only saves [pos0, pos0+n_tok) into kraw_tail[p&3].
+ *       (Only wg 0 ever reads or writes kraw_tail -> 100% race-free!)
+ *   - 0 < wg < n_new:
+ *       pools block b = b0 + wg purely from k_in.
+ *   - wg >= n_pool_wgs (when do_q != 0):
+ *       qi = wg - n_pool_wgs -> tok = qi >> 2, head = qi & 3 (4 indexer Q heads of dim 128).
+ *       RMSNorm with q_norm + NeoX RoPE (n_rot = 64, theta = 1e7) at pos0 + tok -> q_out.
+ */
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer QIn      { float q_in[]; };
+layout(set = 0, binding = 1) readonly buffer KIn      { float k_in[]; };
+layout(set = 0, binding = 2) readonly buffer QNorm    { float q_norm[]; };
+layout(set = 0, binding = 3) readonly buffer KNorm    { float k_norm[]; };
+layout(set = 0, binding = 4) buffer          KRawTail { float kraw_tail[]; };
+layout(set = 0, binding = 5) writeonly buffer KPoolQ8 { uint  kpool_q8[]; };
+layout(set = 0, binding = 6) writeonly buffer KPoolSc { float kpool_sc[]; };
+layout(set = 0, binding = 7) writeonly buffer QOut    { float q_out[]; };
+
+layout(push_constant) uniform Push {
+    uint pos0;
+    uint n_tok;
+    uint q_stride;  /* floats per token in q_in (640 for fused BCQ, 512 for split GGUF) */
+    uint k_stride;  /* floats per token in k_in (640 for fused BCQ, 128 for split GGUF) */
+    uint k_off;     /* float offset of K within k_in row (512 for fused BCQ, 0 for split) */
+    uint do_q;      /* non-zero: also norm+RoPE indexer Q into q_out [n_tok, 4, 128] */
+    float eps;
+    uint pad;
+} pc;
+
+shared float sh_v[128];
+shared float sh_red[128];
+shared uint  sh_q8[128];
+
+void apply_rms_rope_128(float v, float w_val, uint pos, uint d) {
+    sh_red[d] = v * v;
+    barrier();
+    for (uint s = 64u; s > 0u; s >>= 1u) {
+        if (d < s) sh_red[d] += sh_red[d + s];
+        barrier();
+    }
+    float inv = inversesqrt(sh_red[0] * (1.0 / 128.0) + pc.eps);
+    sh_v[d] = v * inv * w_val;
+    barrier();
+    if (d < 32u) {
+        float theta = float(pos) * pow(10000000.0, -2.0 * float(d) / 64.0);
+        float c = cos(theta);
+        float s = sin(theta);
+        float x0 = sh_v[d];
+        float x1 = sh_v[d + 32u];
+        sh_v[d]       = x0 * c - x1 * s;
+        sh_v[d + 32u] = x0 * s + x1 * c;
+    }
+    barrier();
+}
+
+void main(void) {
+    const uint d  = gl_LocalInvocationID.x;
+    const uint wg = gl_WorkGroupID.x;
+
+    const uint pos_end = pc.pos0 + pc.n_tok;
+    const uint b0      = pc.pos0 >> 2u;
+    const uint b_end   = pos_end >> 2u;
+    const uint n_new   = b_end - b0;
+    const uint n_pool_wgs = max(1u, n_new);
+
+    if (wg < n_pool_wgs) {
+        if (wg < n_new) {
+            const uint b = b0 + wg;
+            const uint p_base = b << 2u;
+            float sum = 0.0;
+            for (uint i = 0u; i < 4u; i++) {
+                const uint p = p_base + i;
+                float kv;
+                if (p < pc.pos0) {
+                    kv = kraw_tail[i * 128u + d];
+                } else {
+                    kv = k_in[(p - pc.pos0) * pc.k_stride + pc.k_off + d];
+                }
+                sum += kv;
+            }
+            apply_rms_rope_128(sum * 0.25, k_norm[d], p_base, d);
+
+            /* Quantize sh_v[0..127] to symmetric Q8 (128 int8 + 1 f32 scale) */
+            sh_red[d] = abs(sh_v[d]);
+            barrier();
+            for (uint s = 64u; s > 0u; s >>= 1u) {
+                if (d < s) sh_red[d] = max(sh_red[d], sh_red[d + s]);
+                barrier();
+            }
+            const float amax = sh_red[0];
+            const float sc = (amax > 0.0) ? (amax / 127.0) : 0.0;
+            const float inv_sc = (amax > 0.0) ? (127.0 / amax) : 0.0;
+            const int qi = clamp(int(round(sh_v[d] * inv_sc)), -127, 127);
+            sh_q8[d] = uint(qi) & 255u;
+            barrier();
+            if (d < 32u) {
+                const uint base4 = d << 2u;
+                const uint packed = sh_q8[base4]
+                                  | (sh_q8[base4 + 1u] << 8u)
+                                  | (sh_q8[base4 + 2u] << 16u)
+                                  | (sh_q8[base4 + 3u] << 24u);
+                kpool_q8[b * 32u + d] = packed;
+            }
+            if (d == 0u) {
+                kpool_sc[b] = sc;
+            }
+        }
+        /* Only wg 0 updates kraw_tail, strictly after it finished reading old kraw_tail */
+        if (wg == 0u) {
+            const uint tail_start = max(pc.pos0, b_end << 2u);
+            for (uint p = tail_start; p < pos_end; p++) {
+                kraw_tail[(p & 3u) * 128u + d] = k_in[(p - pc.pos0) * pc.k_stride + pc.k_off + d];
+            }
+        }
+        return;
+    }
+
+    if (pc.do_q == 0u) return;
+    const uint qi   = wg - n_pool_wgs;
+    const uint tok  = qi >> 2u;
+    const uint head = qi & 3u;
+    if (tok >= pc.n_tok) return;
+
+    const float qv = q_in[tok * pc.q_stride + head * 128u + d];
+    apply_rms_rope_128(qv, q_norm[d], pc.pos0 + tok, d);
+    q_out[(tok * 4u + head) * 128u + d] = sh_v[d];
+}

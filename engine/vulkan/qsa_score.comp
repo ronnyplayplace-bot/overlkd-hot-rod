@@ -1,0 +1,62 @@
+#version 460
+/* Qwen4 QSA indexer block scorer:
+ *   score[t, b] = (1 / sqrt(128)) * sum_{h=0..3} max(0.0, dot(q[t, h], kpool[b]))
+ * Compiled with -DBM=1 (decode) and -DBM=8 (prefill, 8x kpool reuse).
+ * Must run with requiredSubgroupSize = 32 (one wave32 per pooled block, 4 blocks per WG).
+ */
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
+#extension GL_EXT_control_flow_attributes : require
+
+#ifndef BM
+#define BM 1
+#endif
+
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer QIn      { vec4  q4[]; };
+layout(set = 0, binding = 1) readonly buffer KPoolQ8  { uint  kpool_q8[]; };
+layout(set = 0, binding = 2) readonly buffer KPoolSc  { float kpool_sc[]; };
+layout(set = 0, binding = 3) writeonly buffer Scores  { float scores[]; };
+
+layout(push_constant) uniform Push {
+    uint pos0;
+    uint t0;
+    uint batch_m;
+    uint n_blocks;
+    uint score_stride;
+    uint pad0, pad1, pad2;
+} pc;
+
+void main(void) {
+    const uint lane = gl_SubgroupInvocationID; /* 0..31 -> dims 4*lane .. 4*lane+3 */
+    const uint b = gl_WorkGroupID.x * 4u + gl_SubgroupID;
+    const uint tm0 = gl_WorkGroupID.y * uint(BM);
+    if (b >= pc.n_blocks || tm0 >= pc.batch_m) return;
+
+    const float sc = kpool_sc[b];
+    const vec4 k4 = vec4(unpack8(int(kpool_q8[b * 32u + lane]))) * sc;
+    const float inv_sqrt_d = 0.08838834764831845; /* 1 / sqrt(128) */
+
+    [[unroll]] for (uint tm = 0u; tm < uint(BM); tm++) {
+        const uint rel_t = tm0 + tm;
+        if (rel_t < pc.batch_m) {
+            const uint t = pc.t0 + rel_t;
+            const uint n_full_t = (pc.pos0 + t + 1u) >> 2u;
+            if (b < n_full_t) {
+                const uint qbase = t * 128u + lane; /* 4 heads * 32 vec4s = 128 vec4s/tok */
+                float d0 = subgroupAdd(dot(k4, q4[qbase]));
+                float d1 = subgroupAdd(dot(k4, q4[qbase + 32u]));
+                float d2 = subgroupAdd(dot(k4, q4[qbase + 64u]));
+                float d3 = subgroupAdd(dot(k4, q4[qbase + 96u]));
+                if (lane == 0u) {
+                    scores[rel_t * pc.score_stride + b] =
+                        (max(0.0, d0) + max(0.0, d1) + max(0.0, d2) + max(0.0, d3)) * inv_sqrt_d;
+                }
+            } else if (lane == 0u) {
+                scores[rel_t * pc.score_stride + b] = -1e30;
+            }
+        }
+    }
+}

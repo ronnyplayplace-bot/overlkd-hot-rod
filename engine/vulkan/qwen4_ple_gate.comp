@@ -1,0 +1,90 @@
+#version 460
+
+#extension GL_EXT_control_flow_attributes : require
+
+/* Qwen4 PLE (n-gram embedding) gate, layer 1 only.  Inputs per token:
+ * key = ple_key @ e [4*2048], value = ple_value @ e [2048], and the residual
+ * x [4*2048] before this layer.  Per stream s:
+ *   kn = rmsnorm(key_s) * norm_key_s,  qn = rmsnorm(x_s) * norm_query_s
+ *   d  = dot(kn, qn) / sqrt(2048);  gate = sigmoid(sign(d) * sqrt(max(|d|, 1e-6)))
+ *   gated_s = value * gate                         -> written to `gated`
+ *   cn_s = rmsnorm(gated_s) * norm_conv_s          -> written to seq row HIST + t
+ * The conv kernel then adds gated + silu(conv(cn)) to x.  Rows 0..HIST-1 of
+ * seq hold the previous tokens' cn (the conv history), copied in by the host.
+ * Dispatch: (n_tok, 1, 1), local_size_x = 256, 8 floats per thread per stream. */
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer Key { float key[]; };
+layout(set = 0, binding = 1) readonly buffer Value { float value[]; };
+layout(set = 0, binding = 2) readonly buffer X { float x[]; };
+layout(set = 0, binding = 3) readonly buffer NormKey { float norm_key[]; };
+layout(set = 0, binding = 4) readonly buffer NormQuery { float norm_query[]; };
+layout(set = 0, binding = 5) readonly buffer NormConv { float norm_conv[]; };
+layout(set = 0, binding = 6) writeonly buffer Gated { float gated[]; };
+layout(set = 0, binding = 7) writeonly buffer Seq { float seq[]; };
+
+layout(push_constant) uniform Push {
+    uint n_tok;
+    uint hist;
+    float eps;
+} pc;
+
+const uint N_EMBD = 2048u;
+const uint HC_DIM = 8192u;
+shared float sh[256];
+
+float wg_sum(float v, uint lid) {
+    sh[lid] = v;
+    barrier();
+    for (uint w = 128u; w > 0u; w >>= 1u) {
+        if (lid < w) sh[lid] += sh[lid + w];
+        barrier();
+    }
+    float r = sh[0];
+    barrier();
+    return r;
+}
+
+void main(void) {
+    uint t = gl_WorkGroupID.x;
+    uint lid = gl_LocalInvocationID.x;
+    float val[8];
+    [[unroll]] for (uint k = 0u; k < 8u; k++) val[k] = value[t * N_EMBD + lid + k * 256u];
+
+    for (uint s = 0u; s < 4u; s++) {
+        uint base = t * HC_DIM + s * N_EMBD;
+        float kv[8], qv[8];
+        float sk = 0.0, sq = 0.0;
+        [[unroll]] for (uint k = 0u; k < 8u; k++) {
+            kv[k] = key[base + lid + k * 256u];
+            qv[k] = x[base + lid + k * 256u];
+            sk += kv[k] * kv[k];
+            sq += qv[k] * qv[k];
+        }
+        float rk = inversesqrt(wg_sum(sk, lid) / float(N_EMBD) + pc.eps);
+        float rq = inversesqrt(wg_sum(sq, lid) / float(N_EMBD) + pc.eps);
+        float dot_part = 0.0;
+        [[unroll]] for (uint k = 0u; k < 8u; k++) {
+            uint i = s * N_EMBD + lid + k * 256u;
+            dot_part += ((kv[k] * rk) * norm_key[i]) * ((qv[k] * rq) * norm_query[i]);
+        }
+        float d = wg_sum(dot_part, lid) * (1.0 / sqrt(float(N_EMBD)));
+        float mag = sqrt(clamp(abs(d), 1e-6, 3.402823e38));
+        float g = 1.0 / (1.0 + exp(-(sign(d) * mag)));
+
+        float gv[8];
+        float sg = 0.0;
+        [[unroll]] for (uint k = 0u; k < 8u; k++) {
+            gv[k] = val[k] * g;
+            sg += gv[k] * gv[k];
+        }
+        float rg = inversesqrt(wg_sum(sg, lid) / float(N_EMBD) + pc.eps);
+        uint seq_base = (pc.hist + t) * HC_DIM + s * N_EMBD;
+        [[unroll]] for (uint k = 0u; k < 8u; k++) {
+            uint i = lid + k * 256u;
+            gated[base + i] = gv[k];
+            seq[seq_base + i] = (gv[k] * rg) * norm_conv[s * N_EMBD + i];
+        }
+    }
+}

@@ -1,0 +1,26 @@
+#version 450
+/* Reduce weighted MoE expert outputs down_tmp[M, top_k, N] -> Y[M, N].
+ * Dispatch: local_size_x = 256, grid = (N / 256, M, 1). */
+#extension GL_EXT_control_flow_attributes : require
+
+layout(local_size_x = 256) in;
+
+layout(std430, binding = 0) readonly  buffer DTMP { float dtmp[]; };
+layout(std430, binding = 1) writeonly buffer Y    { float y[]; };
+
+layout(push_constant) uniform PC {
+    uint M, N, top_k, _pad;
+} pc;
+
+void main() {
+    const uint col = gl_GlobalInvocationID.x;
+    const uint m   = gl_WorkGroupID.y;
+    if (col >= pc.N || m >= pc.M) return;
+
+    const uint base = m * pc.top_k * pc.N + col;
+    float sum = 0.0;
+    for (uint s = 0u; s < pc.top_k; s++) {
+        sum += dtmp[base + s * pc.N];
+    }
+    y[m * pc.N + col] = sum;
+}

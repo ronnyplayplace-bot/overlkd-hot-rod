@@ -1,0 +1,98 @@
+#version 460
+/* BCQ FlashHead top-32 reduction: 1 workgroup of 64 threads reduces n_parts
+ * uvec4(v1, id1, v2, id2) entries -> outp.ids[32], outp.vals[32] sorted
+ * descending by logit (tie-break smaller id). */
+#extension GL_EXT_control_flow_attributes : require
+
+layout(local_size_x = 64) in;
+
+const int K = 32;
+
+layout(std430, binding = 0) readonly buffer Part { uvec4 part[]; };
+layout(std430, binding = 1) writeonly buffer Out {
+    int   ids[K];
+    float vals[K];
+} outp;
+
+layout(push_constant) uniform PC {
+    uint n_parts;
+} pc;
+
+shared float sv[K][64];
+shared int   si[K][64];
+
+bool better(float av, int ai, float bv, int bi) {
+    return ai >= 0 && (bi < 0 || av > bv || (av == bv && ai < bi));
+}
+
+void insert_topk(inout float v[K], inout int idx[K], inout int n, float val, int id) {
+    if (id < 0) return;
+    if (n == K && !better(val, id, v[K - 1], idx[K - 1])) return;
+    int j = n < K ? n++ : K - 1;
+    while (j > 0 && better(val, id, v[j - 1], idx[j - 1])) {
+        v[j] = v[j - 1];
+        idx[j] = idx[j - 1];
+        j--;
+    }
+    v[j] = val;
+    idx[j] = id;
+}
+
+void merge_topk(inout float va[K], inout int ia[K], in float vb[K], in int ib[K]) {
+    float ov[K];
+    int oi[K];
+    int a = 0, b = 0;
+    for (int k = 0; k < K; k++) {
+        bool take_a = a < K && (b >= K || better(va[a], ia[a], vb[b], ib[b]));
+        if (take_a) { ov[k] = va[a]; oi[k] = ia[a]; a++; }
+        else        { ov[k] = vb[b]; oi[k] = ib[b]; b++; }
+    }
+    for (int k = 0; k < K; k++) { va[k] = ov[k]; ia[k] = oi[k]; }
+}
+
+void load_shared(uint lid, out float v[K], out int idx[K]) {
+    for (int k = 0; k < K; k++) { v[k] = sv[k][lid]; idx[k] = si[k][lid]; }
+}
+
+void store_shared(uint lid, in float v[K], in int idx[K]) {
+    for (int k = 0; k < K; k++) { sv[k][lid] = v[k]; si[k][lid] = idx[k]; }
+}
+
+void main() {
+    const uint tid = gl_LocalInvocationID.x;
+    float v[K];
+    int idx[K];
+    int n = 0;
+    for (int k = 0; k < K; k++) {
+        v[k] = uintBitsToFloat(0xff800000u);
+        idx[k] = -1;
+    }
+
+    for (uint k = tid; k < pc.n_parts; k += 64u) {
+        const uvec4 p = part[k];
+        if (p.y != 0xFFFFFFFFu) insert_topk(v, idx, n, uintBitsToFloat(p.x), int(p.y));
+        if (p.w != 0xFFFFFFFFu) insert_topk(v, idx, n, uintBitsToFloat(p.z), int(p.w));
+    }
+
+    store_shared(tid, v, idx);
+    barrier();
+
+    for (uint step = 32u; step != 0u; step >>= 1u) {
+        if (tid < step) {
+            float ov[K];
+            int oi[K];
+            load_shared(tid, v, idx);
+            load_shared(tid + step, ov, oi);
+            merge_topk(v, idx, ov, oi);
+            store_shared(tid, v, idx);
+        }
+        barrier();
+    }
+
+    if (tid != 0u) return;
+    load_shared(0u, v, idx);
+    for (int k = 0; k < K; k++) {
+        outp.ids[k] = idx[k];
+        outp.vals[k] = v[k];
+    }
+}

@@ -1,0 +1,65 @@
+#version 460
+
+/* Sparse in-place save/apply/restore of repeat/presence/frequency penalties
+ * and logit biases across multiple speculative verification rows.
+ *
+ * Each entry in entries[0..n_entries-1] is a unique token ID:
+ *   x = token id (< n_vocab)
+ *   y = base occurrence count in history before verify[0]
+ *   z = floatBitsToUint(bias_val)
+ *   w = bitmask of verify rows j in [0..rows-1] where verify[j] == id
+ *
+ * Pass 0 saves the raw logits to saved[row * n_entries + e] and writes the
+ * penalized/biased logits in place.  Pass 1 restores the exact saved bits so
+ * raw logits remain untouched for subsequent sampling, token_rank, or rewind.
+ */
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) buffer Logits { float logits[]; };
+layout(set = 0, binding = 1) readonly buffer Entries { uvec4 entries[]; };
+layout(set = 0, binding = 2) buffer Saved { float saved[]; };
+
+layout(push_constant) uniform Push {
+    uint  n_vocab;
+    uint  n_entries;
+    uint  pass;
+    float repeat_penalty;
+    float presence_penalty;
+    float frequency_penalty;
+    uint  apply_penalties;
+} pc;
+
+void main(void) {
+    uint e = gl_GlobalInvocationID.x;
+    uint row = gl_WorkGroupID.y;
+    if (e >= pc.n_entries) return;
+
+    uvec4 ent = entries[e];
+    uint id = ent.x;
+    if (id >= pc.n_vocab) return;
+
+    uint logit_idx = row * pc.n_vocab + id;
+    uint save_idx = row * pc.n_entries + e;
+
+    if (pc.pass == 0u) {
+        float l = logits[logit_idx];
+        saved[save_idx] = l;
+        if (pc.apply_penalties != 0u) {
+            uint mask = (2u << row) - 1u;
+            uint cnt = ent.y + uint(bitCount(ent.w & mask));
+            if (cnt > 0u) {
+                if (pc.repeat_penalty != 1.0) {
+                    l = l > 0.0 ? (l / pc.repeat_penalty) : (l * pc.repeat_penalty);
+                }
+                l -= pc.presence_penalty;
+                if (pc.frequency_penalty != 0.0) {
+                    l -= float(cnt) * pc.frequency_penalty;
+                }
+            }
+        }
+        l += uintBitsToFloat(ent.z);
+        logits[logit_idx] = l;
+    } else {
+        logits[logit_idx] = saved[save_idx];
+    }
+}

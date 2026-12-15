@@ -1,0 +1,47 @@
+#version 460
+
+#extension GL_EXT_control_flow_attributes : require
+
+/* Qwen4 (qwen4exp) hyper-connection grouped RMSNorm.
+ * The residual holds 4 parallel streams per token ([n_tok][4][2048]); each
+ * stream is RMS-normalised on its own, then scaled by its slice of the
+ * [4*2048] gamma (the converter already folded gamma to 1 + w).
+ * Dispatch: (4 streams, n_tok, 1), local_size_x = 256, 8 floats per thread. */
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer X { float x[]; };
+layout(set = 0, binding = 1) readonly buffer Gamma { float gamma[]; };
+layout(set = 0, binding = 2) writeonly buffer Out { float y[]; };
+
+layout(push_constant) uniform Push {
+    uint n_tok;
+    float eps;
+} pc;
+
+const uint N_EMBD = 2048u;
+shared float sh[256];
+
+void main(void) {
+    uint s = gl_WorkGroupID.x;
+    uint t = gl_WorkGroupID.y;
+    uint lid = gl_LocalInvocationID.x;
+    uint base = (t * 4u + s) * N_EMBD;
+    float v[8];
+    float acc = 0.0;
+    [[unroll]] for (uint k = 0u; k < 8u; k++) {
+        v[k] = x[base + lid + k * 256u];
+        acc += v[k] * v[k];
+    }
+    sh[lid] = acc;
+    barrier();
+    for (uint w = 128u; w > 0u; w >>= 1u) {
+        if (lid < w) sh[lid] += sh[lid + w];
+        barrier();
+    }
+    float r = inversesqrt(sh[0] / float(N_EMBD) + pc.eps);
+    [[unroll]] for (uint k = 0u; k < 8u; k++) {
+        uint i = lid + k * 256u;
+        y[base + i] = (v[k] * r) * gamma[s * N_EMBD + i];
+    }
+}

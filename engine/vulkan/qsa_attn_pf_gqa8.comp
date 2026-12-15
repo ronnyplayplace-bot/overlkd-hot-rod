@@ -1,0 +1,189 @@
+#version 460
+/* Qwen4 QSA GQA-8 sparse prefill attention:
+ * One 256-thread workgroup (8 wave32s) handles ALL 8 query heads sharing one KV head (kvh, tok).
+ * Each QSA block (4 contiguous KV tokens) is dequantized ONCE into 8 KB LDS (sh_k + sh_v)
+ * and reused across all 8 query heads — 8x less KV cache bandwidth than 1-WG-per-head!
+ * Must run with requiredSubgroupSize = 32 (8 subgroups = 8 Q heads per KV head, head_dim = 256).
+ */
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
+#extension GL_EXT_control_flow_attributes : require
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer Qbuf   { float q[]; };
+layout(set = 0, binding = 1) readonly buffer QG     { float qg[]; };
+layout(set = 0, binding = 2) readonly buffer Kcache { uint  kc[]; };
+layout(set = 0, binding = 3) readonly buffer Vcache { uint  vc[]; };
+layout(set = 0, binding = 4) readonly buffer SelBlk { uint  sel_blk[]; };
+layout(set = 0, binding = 5) writeonly buffer Output { float y[]; };
+
+layout(push_constant) uniform Push {
+    uint pos0;
+    uint n_head;
+    uint n_head_kv;
+    uint head_dim;
+    uint qg_stride;
+    uint n_spans;
+    uint span_keys;
+    uint k_type;
+    uint v_type;
+    uint k_row_bytes;
+    uint v_row_bytes;
+    uint pad;
+} pc;
+
+shared float sh_k[4][256];
+shared float sh_v[4][256];
+
+uint load_k_u8(uint off) { return (kc[off >> 2u] >> ((off & 3u) * 8u)) & 255u; }
+uint load_v_u8(uint off) { return (vc[off >> 2u] >> ((off & 3u) * 8u)) & 255u; }
+float load_k_f16(uint off) { return unpackHalf2x16(load_k_u8(off) | (load_k_u8(off + 1u) << 8u)).x; }
+float load_v_f16(uint off) { return unpackHalf2x16(load_v_u8(off) | (load_v_u8(off + 1u) << 8u)).x; }
+int i8(uint v) { return v >= 128u ? int(v) - 256 : int(v); }
+
+float load_k_elem(uint key, uint kvh, uint dim) {
+    if (pc.k_type == 1u) {
+        /* Q8_0: 8 blocks of 34 bytes per 256-dim head */
+        uint b = key * pc.k_row_bytes + kvh * 272u + (dim >> 5u) * 34u;
+        uint dw = kc[b >> 2u];
+        float d = unpackHalf2x16((b & 2u) == 0u ? dw : (dw >> 16u)).x;
+        uint qb = b + 2u + (dim & 31u);
+        return d * float(i8((kc[qb >> 2u] >> ((qb & 3u) * 8u)) & 255u));
+    }
+    if (pc.k_type == 0u) {
+        uint idx = (key * pc.k_row_bytes) / 2u + kvh * 256u + dim;
+        vec2 pair = unpackHalf2x16(kc[idx >> 1u]);
+        return (idx & 1u) == 0u ? pair.x : pair.y;
+    }
+    /* Q4_0: 8 blocks of 18 bytes */
+    uint b = key * pc.k_row_bytes + kvh * 144u + (dim >> 5u) * 18u;
+    uint dw = kc[b >> 2u];
+    float d = unpackHalf2x16((b & 2u) == 0u ? dw : (dw >> 16u)).x;
+    uint j = dim & 31u;
+    uint qb = b + 2u + (j & 15u);
+    uint qv = (kc[qb >> 2u] >> (((qb & 3u) * 8u) + (j < 16u ? 0u : 4u))) & 15u;
+    return d * float(int(qv) - 8);
+}
+
+float load_v_elem(uint key, uint kvh, uint dim) {
+    if (pc.v_type == 2u) {
+        /* Q4_0: 8 blocks of 18 bytes */
+        uint b = key * pc.v_row_bytes + kvh * 144u + (dim >> 5u) * 18u;
+        uint dw = vc[b >> 2u];
+        float d = unpackHalf2x16((b & 2u) == 0u ? dw : (dw >> 16u)).x;
+        uint j = dim & 31u;
+        uint qb = b + 2u + (j & 15u);
+        uint qv = (vc[qb >> 2u] >> (((qb & 3u) * 8u) + (j < 16u ? 0u : 4u))) & 15u;
+        return d * float(int(qv) - 8);
+    }
+    if (pc.v_type == 0u) {
+        uint idx = (key * pc.v_row_bytes) / 2u + kvh * 256u + dim;
+        vec2 pair = unpackHalf2x16(vc[idx >> 1u]);
+        return (idx & 1u) == 0u ? pair.x : pair.y;
+    }
+    /* Q8_0 */
+    uint b = key * pc.v_row_bytes + kvh * 272u + (dim >> 5u) * 34u;
+    uint dw = vc[b >> 2u];
+    float d = unpackHalf2x16((b & 2u) == 0u ? dw : (dw >> 16u)).x;
+    uint qb = b + 2u + (dim & 31u);
+    return d * float(i8((vc[qb >> 2u] >> ((qb & 3u) * 8u)) & 255u));
+}
+
+void main(void) {
+    const uint lid  = gl_LocalInvocationID.x;   /* 0..255 */
+    const uint qh   = gl_SubgroupID;            /* 0..7 -> one Q head per wave32 */
+    const uint lane = gl_SubgroupInvocationID;  /* 0..31 -> dims lane + 32*r (r=0..7) */
+    const uint kvh  = gl_WorkGroupID.x;         /* 0..n_head_kv-1 */
+    const uint tok  = gl_WorkGroupID.y;
+    const uint h    = kvh * 8u + qh;
+
+    const uint p          = pc.pos0 + tok;
+    const uint n_full_blk = (p + 1u) >> 2u;
+    const uint n_sel_blk  = min(n_full_blk, 512u);
+    const uint tail_cnt   = (p + 1u) & 3u;
+
+    const float scale = 0.0625; /* 1 / sqrt(256) */
+
+    /* Load this wave's Q head [256] into 8 registers per lane */
+    float qv[8];
+    float acc[8];
+    const uint q_base = (tok * pc.n_head + h) * 256u;
+    [[unroll]] for (uint r = 0u; r < 8u; r++) {
+        qv[r]  = q[q_base + r * 32u + lane];
+        acc[r] = 0.0;
+    }
+    float m = -3.402823466e38;
+    float l = 0.0;
+
+    /* Stream selected 4-token blocks: 256 threads cooperatively load 4 K + 4 V rows */
+    const uint sel_base = tok * 512u;
+    for (uint bi = 0u; bi < n_sel_blk; bi++) {
+        const uint k0 = sel_blk[sel_base + bi] << 2u;
+        [[unroll]] for (uint i = 0u; i < 4u; i++) {
+            sh_k[i][lid] = load_k_elem(k0 + i, kvh, lid);
+            sh_v[i][lid] = load_v_elem(k0 + i, kvh, lid);
+        }
+        barrier();
+
+        float s[4];
+        [[unroll]] for (uint i = 0u; i < 4u; i++) {
+            float d = 0.0;
+            [[unroll]] for (uint r = 0u; r < 8u; r++) {
+                d += qv[r] * sh_k[i][r * 32u + lane];
+            }
+            s[i] = subgroupAdd(d) * scale;
+        }
+        const float tmax = max(max(s[0], s[1]), max(s[2], s[3]));
+        const float nm = max(m, tmax);
+        const float rs = exp(m - nm);
+        l *= rs;
+        [[unroll]] for (uint r = 0u; r < 8u; r++) acc[r] *= rs;
+
+        [[unroll]] for (uint i = 0u; i < 4u; i++) {
+            const float w = exp(s[i] - nm);
+            l += w;
+            [[unroll]] for (uint r = 0u; r < 8u; r++) {
+                acc[r] += w * sh_v[i][r * 32u + lane];
+            }
+        }
+        m = nm;
+        barrier();
+    }
+
+    /* Incomplete tail (0..3 tokens at [4*n_full_blk .. p]) */
+    if (tail_cnt > 0u) {
+        const uint k0 = n_full_blk << 2u;
+        for (uint i = 0u; i < tail_cnt; i++) {
+            sh_k[i][lid] = load_k_elem(k0 + i, kvh, lid);
+            sh_v[i][lid] = load_v_elem(k0 + i, kvh, lid);
+        }
+        barrier();
+
+        for (uint i = 0u; i < tail_cnt; i++) {
+            float d = 0.0;
+            [[unroll]] for (uint r = 0u; r < 8u; r++) {
+                d += qv[r] * sh_k[i][r * 32u + lane];
+            }
+            const float si = subgroupAdd(d) * scale;
+            const float nm = max(m, si);
+            const float rs = exp(m - nm);
+            const float w  = exp(si - nm);
+            l = l * rs + w;
+            [[unroll]] for (uint r = 0u; r < 8u; r++) {
+                acc[r] = acc[r] * rs + w * sh_v[i][r * 32u + lane];
+            }
+            m = nm;
+        }
+    }
+
+    const float inv = (l > 0.0) ? (1.0 / l) : 1.0;
+    const uint g_base = tok * pc.qg_stride + h * 512u + 256u;
+    const uint y_base = (tok * pc.n_head + h) * 256u;
+    [[unroll]] for (uint r = 0u; r < 8u; r++) {
+        const uint dim = r * 32u + lane;
+        const float g = qg[g_base + dim];
+        y[y_base + dim] = (acc[r] * inv) * (1.0 / (1.0 + exp(-g)));
+    }
+}

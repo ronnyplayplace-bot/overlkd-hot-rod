@@ -1,0 +1,12 @@
+{
+  "arch": "qwen4_moe",
+  "notes": "Derived from P2 fp32 sensitivity (tests/bcq_bench/runs/p2_sense.json) + Layer 0/3 held-out GPTQ sweeps: shared_expert (0.475 KLD/GB) and attn (0.285 KLD/GB) -> q8r (+0.192 GiB); gdn (0.096 KLD/GB) -> q6r (+0.234 GiB); HC/router/indexer/ple -> q8r; experts gate_up AND down -> alloc + WHT-32 rotation (cuts down held-out GPTQ MSE 15-62% vs unrotated).",
+  "rules": [
+    ["mlp\\.experts\\.gate_up_proj$", "alloc", true],
+    ["mlp\\.experts\\.down_proj$", "alloc", true],
+    ["mlp\\.shared_expert\\.(gate|up|down)_proj\\.weight$", "q8r", false],
+    ["self_attn\\.(q|k|v|o)_proj\\.weight$", "q8r", false],
+    ["linear_attn\\.(in_proj_qkv|in_proj_z|out_proj)\\.weight$", "q6r", true],
+    ["(mlp\\.gate\\.weight|shared_expert_gate|in_proj_a|in_proj_b|hyper_connection|indexer|ple\\.(key|value)_proj)", "q8r", false]
+  ]
+}

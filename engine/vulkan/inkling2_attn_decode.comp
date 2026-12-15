@@ -1,0 +1,473 @@
+#version 460
+
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#extension GL_EXT_control_flow_attributes : require
+
+/* Inkling-2-Mini Split-K + GQA-3 FlashAttention decode (n_tok == 1 or P36_BATCH 2..4 rows, head_dim == 128).
+ * Each workgroup handles 1 KV head (ALL 3 GQA query heads simultaneously!) and 1 K-split.
+ * 256 threads = 8 half-waves of 32 lanes (forced wave32 in vk_02_use_attn_qtile2.inc).
+ * Optimizations:
+ *  - Full-attention KV uses 32-token contiguous blocks [slot>>5, kvh, slot&31] (100% cache-line
+ *    efficiency on 80B Q4_1 / 136B Q8 rows instead of 62.5% / 71% strided waste).
+ *  - far_split fast path (k_end <= pos - rel_extent: 97%+ of splits at >= 32k) skips rel_bias
+ *    loads/branches/FMAs and walks contiguous 32-key blocks with constant stride.
+ *  - Q4_1 fast IEEE-754 0x64006400 f16 unpack + v_pk_fma_f16 Q.K + direct v_fma_mix_f32 P.V.
+ *  - Rescale-only [[branch]] online softmax (uniform in wave32: skips rescale ~95% of iters).
+ *  - Sequential 1-head-at-a-time epilogue using 4.6 KB LDS (down from 12.8 KB -> 14 WGs/CU).
+ * Dispatch: (n_head_kv = 8, n_splits, 1 [or n_tok for P36_BATCH]). */
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+#ifdef KV_Q4
+#define KV_WORDS 20u
+#define KV_ELEM uint
+/* Fast Q4_1 -> 2 x f16vec2 unpack using IEEE-754 0x64006400 (1024.0h) magic bias:
+ * Lane 2*i owns dims (8i+0, 8i+4, 8i+1, 8i+5); lane 2*i+1 owns (8i+2, 8i+6, 8i+3, 8i+7). */
+void kvq4_h(uint w, uint sm, uint sh8, out f16vec2 lo, out f16vec2 hi) {
+    uint ws = w >> sh8;
+    uint p0 = (ws & 0x000f000fu) | 0x64006400u;
+    uint p1 = ((ws >> 4u) & 0x000f000fu) | 0x64006400u;
+    f16vec2 dm = unpackFloat2x16(sm);
+    f16vec2 d = f16vec2(dm.x);
+    f16vec2 m = f16vec2(dm.y);
+    lo = fma(unpackFloat2x16(p0) - f16vec2(1024.0hf), d, m);
+    hi = fma(unpackFloat2x16(p1) - f16vec2(1024.0hf), d, m);
+}
+#elif defined(KV_Q8)
+#define KV_WORDS 34u
+#define KV_ELEM uint
+vec4 kvq8(uint w, uint sw, uint sshift) {
+    float d = unpackHalf2x16(sw >> sshift).x;
+    return vec4(float(bitfieldExtract(int(w), 0, 8)), float(bitfieldExtract(int(w), 8, 8)),
+                float(bitfieldExtract(int(w), 16, 8)), float(bitfieldExtract(int(w), 24, 8))) * d;
+}
+#define LOAD_KV(BUF, hb) kvq8(BUF[(hb) + lane], BUF[(hb) + lane_s], sshift)
+#else
+#define KV_WORDS 32u
+#define KV_ELEM f16vec4
+#define LOAD_KV(BUF, hb) vec4(BUF[(hb) + lane])
+#endif
+
+#define KV_HEAD_LIN(slot) (((slot) * pc.n_head_kv + kvh) * KV_WORDS)
+#define KV_HEAD_BLK(slot) (((((slot) >> 5u) * pc.n_head_kv + kvh) * 32u + ((slot) & 31u)) * KV_WORDS)
+
+layout(set = 0, binding = 0) readonly buffer QBuf { vec4 q_buf[]; };
+layout(set = 0, binding = 1) readonly buffer RBuf { float r_buf[]; };
+layout(set = 0, binding = 2) readonly buffer RelBias { float rel_bias[]; };
+layout(set = 0, binding = 3) readonly buffer Sinks { float sinks[]; };
+layout(set = 0, binding = 4) readonly buffer GateBuf { vec4 gate_buf[]; };
+layout(set = 0, binding = 5) readonly buffer CacheK { KV_ELEM cache_k[]; };
+layout(set = 0, binding = 6) readonly buffer CacheV { KV_ELEM cache_v[]; };
+layout(set = 0, binding = 7) writeonly buffer OutBuf { vec4 out_buf[]; };
+layout(set = 0, binding = 8) writeonly buffer PartBuf { float part_buf[]; };
+#ifdef P36_BATCH
+layout(set = 0, binding = 9) readonly buffer CacheK1 { KV_ELEM cache_k1[]; };
+layout(set = 0, binding = 10) readonly buffer CacheV1 { KV_ELEM cache_v1[]; };
+layout(set = 0, binding = 11) readonly buffer CacheK2 { KV_ELEM cache_k2[]; };
+layout(set = 0, binding = 12) readonly buffer CacheV2 { KV_ELEM cache_v2[]; };
+layout(set = 0, binding = 13) readonly buffer CacheK3 { KV_ELEM cache_k3[]; };
+layout(set = 0, binding = 14) readonly buffer CacheV3 { KV_ELEM cache_v3[]; };
+layout(push_constant) uniform Push {
+    uint n_head;
+    uint n_head_kv;
+    uint is_swa;
+    uint rel_extent;
+    uint part_splits;
+    uint active_mask;
+    float scale;
+    uint pad0;
+    uvec4 pos_arr;
+    uvec4 kv_cap_arr;
+    uvec4 n_splits_arr;
+} pc;
+#else
+layout(push_constant) uniform Push {
+    uint n_head;
+    uint n_head_kv;
+    uint pos;
+    uint kv_cap;
+    uint is_swa;
+    uint rel_extent;
+    uint n_splits;
+    float scale;
+} pc;
+#endif
+
+const float LOG2E = 1.4426950408889634;
+
+/* 4.6 KB LDS (down from 12.8 KB) removes the 5 WG/CU LDS cap on RDNA1. */
+shared float sh_m[3][8];
+shared float sh_l[3][8];
+shared vec4 sh_o[8][32];
+
+void sum32_3(inout float v0, inout float v1, inout float v2) {
+    v0 += subgroupShuffleXor(v0, 16u); v1 += subgroupShuffleXor(v1, 16u); v2 += subgroupShuffleXor(v2, 16u);
+    v0 += subgroupShuffleXor(v0,  8u); v1 += subgroupShuffleXor(v1,  8u); v2 += subgroupShuffleXor(v2,  8u);
+    v0 += subgroupShuffleXor(v0,  4u); v1 += subgroupShuffleXor(v1,  4u); v2 += subgroupShuffleXor(v2,  4u);
+    v0 += subgroupShuffleXor(v0,  2u); v1 += subgroupShuffleXor(v1,  2u); v2 += subgroupShuffleXor(v2,  2u);
+    v0 += subgroupShuffleXor(v0,  1u); v1 += subgroupShuffleXor(v1,  1u); v2 += subgroupShuffleXor(v2,  1u);
+}
+
+void sum32_6(inout float a0, inout float a1, inout float a2,
+             inout float b0, inout float b1, inout float b2) {
+    a0 += subgroupShuffleXor(a0, 16u); a1 += subgroupShuffleXor(a1, 16u); a2 += subgroupShuffleXor(a2, 16u);
+    b0 += subgroupShuffleXor(b0, 16u); b1 += subgroupShuffleXor(b1, 16u); b2 += subgroupShuffleXor(b2, 16u);
+    a0 += subgroupShuffleXor(a0,  8u); a1 += subgroupShuffleXor(a1,  8u); a2 += subgroupShuffleXor(a2,  8u);
+    b0 += subgroupShuffleXor(b0,  8u); b1 += subgroupShuffleXor(b1,  8u); b2 += subgroupShuffleXor(b2,  8u);
+    a0 += subgroupShuffleXor(a0,  4u); a1 += subgroupShuffleXor(a1,  4u); a2 += subgroupShuffleXor(a2,  4u);
+    b0 += subgroupShuffleXor(b0,  4u); b1 += subgroupShuffleXor(b1,  4u); b2 += subgroupShuffleXor(b2,  4u);
+    a0 += subgroupShuffleXor(a0,  2u); a1 += subgroupShuffleXor(a1,  2u); a2 += subgroupShuffleXor(a2,  2u);
+    b0 += subgroupShuffleXor(b0,  2u); b1 += subgroupShuffleXor(b1,  2u); b2 += subgroupShuffleXor(b2,  2u);
+    a0 += subgroupShuffleXor(a0,  1u); a1 += subgroupShuffleXor(a1,  1u); a2 += subgroupShuffleXor(a2,  1u);
+    b0 += subgroupShuffleXor(b0,  1u); b1 += subgroupShuffleXor(b1,  1u); b2 += subgroupShuffleXor(b2,  1u);
+}
+
+#ifdef KV_Q4
+vec4 perm_to_pair(vec4 v, uint is_odd) {
+    vec4 peer = subgroupShuffleXor(v, 1u);
+    return (is_odd == 0u) ? vec4(v.x, peer.x, v.y, peer.y)
+                          : vec4(peer.z, v.z, peer.w, v.w);
+}
+vec4 perm_from_pair(vec4 v, uint is_odd) {
+    vec4 peer = subgroupShuffleXor(v, 1u);
+    return (is_odd == 0u) ? vec4(v.x, v.z, peer.x, peer.z)
+                          : vec4(peer.y, peer.w, v.y, v.w);
+}
+#endif
+
+#ifdef KV_Q4
+#define ATTN_FAR_PAIR(CK, CV, kv_base0, kv_base1) do { \
+    uint kw0 = CK[kv_base0 + lane_w], ks0 = CK[kv_base0 + lane_s]; \
+    uint kw1 = CK[kv_base1 + lane_w], ks1 = CK[kv_base1 + lane_s]; \
+    uint vw0 = CV[kv_base0 + lane_w], vs0 = CV[kv_base0 + lane_s]; \
+    uint vw1 = CV[kv_base1 + lane_w], vs1 = CV[kv_base1 + lane_s]; \
+    f16vec2 k0a, k0b, k1a, k1b, v0a, v0b, v1a, v1b; \
+    kvq4_h(kw0, ks0, sh8, k0a, k0b); \
+    kvq4_h(kw1, ks1, sh8, k1a, k1b); \
+    kvq4_h(vw0, vs0, sh8, v0a, v0b); \
+    kvq4_h(vw1, vs1, sh8, v1a, v1b); \
+    f16vec2 d0a = fma(q0a, k0a, q0b * k0b); \
+    f16vec2 d1a = fma(q1a, k0a, q1b * k0b); \
+    f16vec2 d2a = fma(q2a, k0a, q2b * k0b); \
+    f16vec2 d0b = fma(q0a, k1a, q0b * k1b); \
+    f16vec2 d1b = fma(q1a, k1a, q1b * k1b); \
+    f16vec2 d2b = fma(q2a, k1a, q2b * k1b); \
+    s0a = float(d0a.x) + float(d0a.y); \
+    s1a = float(d1a.x) + float(d1a.y); \
+    s2a = float(d2a.x) + float(d2a.y); \
+    s0b = float(d0b.x) + float(d0b.y); \
+    s1b = float(d1b.x) + float(d1b.y); \
+    s2b = float(d2b.x) + float(d2b.y); \
+    vv0 = vec4(v0a, v0b); vv1 = vec4(v1a, v1b); \
+} while (false)
+
+#define ATTN_FAR_SINGLE(CK, CV, kv_base) do { \
+    f16vec2 k0a, k0b, v0a, v0b; \
+    kvq4_h(CK[kv_base + lane_w], CK[kv_base + lane_s], sh8, k0a, k0b); \
+    kvq4_h(CV[kv_base + lane_w], CV[kv_base + lane_s], sh8, v0a, v0b); \
+    vv = vec4(v0a, v0b); \
+    f16vec2 d0 = fma(q0a, k0a, q0b * k0b); \
+    f16vec2 d1 = fma(q1a, k0a, q1b * k0b); \
+    f16vec2 d2 = fma(q2a, k0a, q2b * k0b); \
+    s0 = float(d0.x) + float(d0.y); \
+    s1 = float(d1.x) + float(d1.y); \
+    s2 = float(d2.x) + float(d2.y); \
+} while (false)
+
+#define ATTN_NEAR_PAIR(CK, CV, kv_base0, kv_base1) do { \
+    f16vec2 k0a, k0b, k1a, k1b, v0a, v0b, v1a, v1b; \
+    kvq4_h(CK[kv_base0 + lane_w], CK[kv_base0 + lane_s], sh8, k0a, k0b); \
+    kvq4_h(CK[kv_base1 + lane_w], CK[kv_base1 + lane_s], sh8, k1a, k1b); \
+    kvq4_h(CV[kv_base0 + lane_w], CV[kv_base0 + lane_s], sh8, v0a, v0b); \
+    kvq4_h(CV[kv_base1 + lane_w], CV[kv_base1 + lane_s], sh8, v1a, v1b); \
+    f16vec2 d0a = fma(q0a, k0a, q0b * k0b); \
+    f16vec2 d1a = fma(q1a, k0a, q1b * k0b); \
+    f16vec2 d2a = fma(q2a, k0a, q2b * k0b); \
+    f16vec2 d0b = fma(q0a, k1a, q0b * k1b); \
+    f16vec2 d1b = fma(q1a, k1a, q1b * k1b); \
+    f16vec2 d2b = fma(q2a, k1a, q2b * k1b); \
+    s0a = fma(r0, rb0, float(d0a.x) + float(d0a.y)); \
+    s1a = fma(r1, rb0, float(d1a.x) + float(d1a.y)); \
+    s2a = fma(r2, rb0, float(d2a.x) + float(d2a.y)); \
+    s0b = fma(r0, rb1, float(d0b.x) + float(d0b.y)); \
+    s1b = fma(r1, rb1, float(d1b.x) + float(d1b.y)); \
+    s2b = fma(r2, rb1, float(d2b.x) + float(d2b.y)); \
+    vv0 = vec4(v0a, v0b); vv1 = vec4(v1a, v1b); \
+} while (false)
+
+#define ATTN_NEAR_SINGLE(CK, CV, kv_base) do { \
+    f16vec2 k0a, k0b, v0a, v0b; \
+    kvq4_h(CK[kv_base + lane_w], CK[kv_base + lane_s], sh8, k0a, k0b); \
+    kvq4_h(CV[kv_base + lane_w], CV[kv_base + lane_s], sh8, v0a, v0b); \
+    vv = vec4(v0a, v0b); \
+    f16vec2 d0 = fma(q0a, k0a, q0b * k0b); \
+    f16vec2 d1 = fma(q1a, k0a, q1b * k0b); \
+    f16vec2 d2 = fma(q2a, k0a, q2b * k0b); \
+    s0 = fma(r0, rb, float(d0.x) + float(d0.y)); \
+    s1 = fma(r1, rb, float(d1.x) + float(d1.y)); \
+    s2 = fma(r2, rb, float(d2.x) + float(d2.y)); \
+} while (false)
+#else
+#define ATTN_FAR_PAIR(CK, CV, kv_base0, kv_base1) do { \
+    vec4 kv0 = LOAD_KV(CK, kv_base0); \
+    vec4 kv1 = LOAD_KV(CK, kv_base1); \
+    vv0 = LOAD_KV(CV, kv_base0); \
+    vv1 = LOAD_KV(CV, kv_base1); \
+    s0a = dot(q0, kv0); s1a = dot(q1, kv0); s2a = dot(q2, kv0); \
+    s0b = dot(q0, kv1); s1b = dot(q1, kv1); s2b = dot(q2, kv1); \
+} while (false)
+
+#define ATTN_FAR_SINGLE(CK, CV, kv_base) do { \
+    vec4 kv = LOAD_KV(CK, kv_base); \
+    vv = LOAD_KV(CV, kv_base); \
+    s0 = dot(q0, kv); s1 = dot(q1, kv); s2 = dot(q2, kv); \
+} while (false)
+
+#define ATTN_NEAR_PAIR(CK, CV, kv_base0, kv_base1) do { \
+    vec4 kv0 = LOAD_KV(CK, kv_base0); \
+    vec4 kv1 = LOAD_KV(CK, kv_base1); \
+    vv0 = LOAD_KV(CV, kv_base0); \
+    vv1 = LOAD_KV(CV, kv_base1); \
+    s0a = fma(r0, rb0, dot(q0, kv0)); \
+    s1a = fma(r1, rb0, dot(q1, kv0)); \
+    s2a = fma(r2, rb0, dot(q2, kv0)); \
+    s0b = fma(r0, rb1, dot(q0, kv1)); \
+    s1b = fma(r1, rb1, dot(q1, kv1)); \
+    s2b = fma(r2, rb1, dot(q2, kv1)); \
+} while (false)
+
+#define ATTN_NEAR_SINGLE(CK, CV, kv_base) do { \
+    vec4 kv = LOAD_KV(CK, kv_base); \
+    vv = LOAD_KV(CV, kv_base); \
+    s0 = fma(r0, rb, dot(q0, kv)); \
+    s1 = fma(r1, rb, dot(q1, kv)); \
+    s2 = fma(r2, rb, dot(q2, kv)); \
+} while (false)
+#endif
+
+#define ATTN_KV_BODY(CK, CV) do { \
+    [[branch]] if (far_split) { \
+        uint blk_stride = pc.n_head_kv * 32u * KV_WORDS; \
+        uint base = ((k_begin >> 5u) * pc.n_head_kv + kvh) * 32u * KV_WORDS + hw * KV_WORDS; \
+        uint kb = k_begin; \
+        for (; kb + 32u <= k_end; kb += 32u) { \
+            [[unroll]] for (uint half_i = 0u; half_i < 2u; half_i++) { \
+                uint kv_base0 = base + half_i * (16u * KV_WORDS); \
+                uint kv_base1 = kv_base0 + 8u * KV_WORDS; \
+                float s0a, s1a, s2a, s0b, s1b, s2b; \
+                vec4 vv0, vv1; \
+                ATTN_FAR_PAIR(CK, CV, kv_base0, kv_base1); \
+                sum32_6(s0a, s1a, s2a, s0b, s1b, s2b); \
+                float mp0 = max(s0a, s0b); \
+                [[branch]] if (mp0 > m0) { float a0 = exp2(m0 - mp0); o0 *= a0; l0 *= a0; m0 = mp0; } \
+                float p0a = exp2(s0a - m0), p0b = exp2(s0b - m0); \
+                float mp1 = max(s1a, s1b); \
+                [[branch]] if (mp1 > m1) { float a1 = exp2(m1 - mp1); o1 *= a1; l1 *= a1; m1 = mp1; } \
+                float p1a = exp2(s1a - m1), p1b = exp2(s1b - m1); \
+                float mp2 = max(s2a, s2b); \
+                [[branch]] if (mp2 > m2) { float a2 = exp2(m2 - mp2); o2 *= a2; l2 *= a2; m2 = mp2; } \
+                float p2a = exp2(s2a - m2), p2b = exp2(s2b - m2); \
+                o0 = fma(vv0, vec4(p0a), fma(vv1, vec4(p0b), o0)); l0 += p0a + p0b; \
+                o1 = fma(vv0, vec4(p1a), fma(vv1, vec4(p1b), o1)); l1 += p1a + p1b; \
+                o2 = fma(vv0, vec4(p2a), fma(vv1, vec4(p2b), o2)); l2 += p2a + p2b; \
+            } \
+            base += blk_stride; \
+        } \
+        for (k = kb + hw; k < k_end; k += 8u) { \
+            uint kv_base = KV_HEAD_BLK(k); \
+            float s0, s1, s2; \
+            vec4 vv; \
+            ATTN_FAR_SINGLE(CK, CV, kv_base); \
+            sum32_3(s0, s1, s2); \
+            [[branch]] if (s0 > m0) { float a0 = exp2(m0 - s0); o0 *= a0; l0 *= a0; m0 = s0; } \
+            float p0 = exp2(s0 - m0); o0 = fma(vv, vec4(p0), o0); l0 += p0; \
+            [[branch]] if (s1 > m1) { float a1 = exp2(m1 - s1); o1 *= a1; l1 *= a1; m1 = s1; } \
+            float p1 = exp2(s1 - m1); o1 = fma(vv, vec4(p1), o1); l1 += p1; \
+            [[branch]] if (s2 > m2) { float a2 = exp2(m2 - s2); o2 *= a2; l2 *= a2; m2 = s2; } \
+            float p2 = exp2(s2 - m2); o2 = fma(vv, vec4(p2), o2); l2 += p2; \
+        } \
+    } else { \
+        float r0 = (lane < 16u) ? r_buf[(h_base + h0 + 0u) * 16u + lane] * LOG2E : 0.0; \
+        float r1 = (lane < 16u) ? r_buf[(h_base + h0 + 1u) * 16u + lane] * LOG2E : 0.0; \
+        float r2 = (lane < 16u) ? r_buf[(h_base + h0 + 2u) * 16u + lane] * LOG2E : 0.0; \
+        uint mask = kv_cap_t - 1u; \
+        for (; k + 8u < k_end; k += 16u) { \
+            uint k1 = k + 8u; \
+            uint slot0 = (pc.is_swa != 0u) ? (k & mask) : k; \
+            uint slot1 = (pc.is_swa != 0u) ? (k1 & mask) : k1; \
+            uint kv_base0 = (pc.is_swa == 0u) ? KV_HEAD_BLK(slot0) : KV_HEAD_LIN(slot0); \
+            uint kv_base1 = (pc.is_swa == 0u) ? KV_HEAD_BLK(slot1) : KV_HEAD_LIN(slot1); \
+            uint dist0 = pos_t - k; \
+            uint dist1 = pos_t - k1; \
+            float rb0 = (dist0 < pc.rel_extent && lane < 16u) ? rel_bias[dist0 * 16u + lane] : 0.0; \
+            float rb1 = (dist1 < pc.rel_extent && lane < 16u) ? rel_bias[dist1 * 16u + lane] : 0.0; \
+            float s0a, s1a, s2a, s0b, s1b, s2b; \
+            vec4 vv0, vv1; \
+            ATTN_NEAR_PAIR(CK, CV, kv_base0, kv_base1); \
+            sum32_6(s0a, s1a, s2a, s0b, s1b, s2b); \
+            float mp0 = max(s0a, s0b); \
+            [[branch]] if (mp0 > m0) { float a0 = exp2(m0 - mp0); o0 *= a0; l0 *= a0; m0 = mp0; } \
+            float p0a = exp2(s0a - m0), p0b = exp2(s0b - m0); \
+            o0 = fma(vv0, vec4(p0a), fma(vv1, vec4(p0b), o0)); l0 += p0a + p0b; \
+            float mp1 = max(s1a, s1b); \
+            [[branch]] if (mp1 > m1) { float a1 = exp2(m1 - mp1); o1 *= a1; l1 *= a1; m1 = mp1; } \
+            float p1a = exp2(s1a - m1), p1b = exp2(s1b - m1); \
+            o1 = fma(vv0, vec4(p1a), fma(vv1, vec4(p1b), o1)); l1 += p1a + p1b; \
+            float mp2 = max(s2a, s2b); \
+            [[branch]] if (mp2 > m2) { float a2 = exp2(m2 - mp2); o2 *= a2; l2 *= a2; m2 = mp2; } \
+            float p2a = exp2(s2a - m2), p2b = exp2(s2b - m2); \
+            o2 = fma(vv0, vec4(p2a), fma(vv1, vec4(p2b), o2)); l2 += p2a + p2b; \
+        } \
+        if (k < k_end) { \
+            uint slot = (pc.is_swa != 0u) ? (k & mask) : k; \
+            uint kv_base = (pc.is_swa == 0u) ? KV_HEAD_BLK(slot) : KV_HEAD_LIN(slot); \
+            uint dist = pos_t - k; \
+            float rb = (dist < pc.rel_extent && lane < 16u) ? rel_bias[dist * 16u + lane] : 0.0; \
+            float s0, s1, s2; \
+            vec4 vv; \
+            ATTN_NEAR_SINGLE(CK, CV, kv_base); \
+            sum32_3(s0, s1, s2); \
+            [[branch]] if (s0 > m0) { float a0 = exp2(m0 - s0); o0 *= a0; l0 *= a0; m0 = s0; } \
+            float p0 = exp2(s0 - m0); o0 = fma(vv, vec4(p0), o0); l0 += p0; \
+            [[branch]] if (s1 > m1) { float a1 = exp2(m1 - s1); o1 *= a1; l1 *= a1; m1 = s1; } \
+            float p1 = exp2(s1 - m1); o1 = fma(vv, vec4(p1), o1); l1 += p1; \
+            [[branch]] if (s2 > m2) { float a2 = exp2(m2 - s2); o2 *= a2; l2 *= a2; m2 = s2; } \
+            float p2 = exp2(s2 - m2); o2 = fma(vv, vec4(p2), o2); l2 += p2; \
+        } \
+    } \
+} while (false)
+
+void main(void) {
+    uint kvh = gl_WorkGroupID.x;
+    uint split = gl_WorkGroupID.y;
+#ifdef P36_BATCH
+    uint tok = gl_WorkGroupID.z;
+    if ((pc.active_mask & (1u << tok)) == 0u) return;
+    uint pos_t = pc.pos_arr[tok];
+    uint kv_cap_t = pc.kv_cap_arr[tok];
+    uint n_splits_t = pc.n_splits_arr[tok];
+    if (split >= n_splits_t) return;
+    uint h_base = tok * pc.n_head;
+#else
+    uint pos_t = pc.pos;
+    uint kv_cap_t = pc.kv_cap;
+    uint n_splits_t = pc.n_splits;
+    uint h_base = 0u;
+#endif
+    uint tid = gl_LocalInvocationID.x;
+    uint hw = tid >> 5u;       /* 0..7 half-wave */
+    uint lane = tid & 31u;     /* 0..31: 4 dims per lane -> 128 dims total */
+
+    uint h0 = kvh * 3u;
+    float q_scale = pc.scale * LOG2E;
+#ifdef KV_Q4
+    uint lane_w = lane >> 1u;
+    uint lane_s = 16u + (lane >> 3u);
+    uint is_odd = lane & 1u;
+    uint sh8 = is_odd * 8u;
+    vec4 q0f = perm_to_pair(q_buf[(h_base + h0 + 0u) * 32u + lane] * q_scale, is_odd);
+    vec4 q1f = perm_to_pair(q_buf[(h_base + h0 + 1u) * 32u + lane] * q_scale, is_odd);
+    vec4 q2f = perm_to_pair(q_buf[(h_base + h0 + 2u) * 32u + lane] * q_scale, is_odd);
+    f16vec2 q0a = f16vec2(q0f.xy), q0b = f16vec2(q0f.zw);
+    f16vec2 q1a = f16vec2(q1f.xy), q1b = f16vec2(q1f.zw);
+    f16vec2 q2a = f16vec2(q2f.xy), q2b = f16vec2(q2f.zw);
+#else
+#ifdef KV_Q8
+    uint lane_s = 32u + (lane >> 4u);
+    uint sshift = 16u * ((lane >> 3u) & 1u);
+#endif
+    vec4 q0 = q_buf[(h_base + h0 + 0u) * 32u + lane] * q_scale;
+    vec4 q1 = q_buf[(h_base + h0 + 1u) * 32u + lane] * q_scale;
+    vec4 q2 = q_buf[(h_base + h0 + 2u) * 32u + lane] * q_scale;
+#endif
+
+    uint k_start_all = (pc.is_swa != 0u && pos_t >= pc.rel_extent) ? (pos_t - pc.rel_extent + 1u) : 0u;
+    uint k_end_all = pos_t + 1u;
+    uint k_total = k_end_all - k_start_all;
+    uint k_per = (k_total + n_splits_t - 1u) / n_splits_t;
+    if (pc.is_swa == 0u && k_per >= 32u) k_per = (k_per + 31u) & ~31u;
+    uint k_begin = k_start_all + split * k_per;
+    uint k_end = min(k_begin + k_per, k_end_all);
+
+    bool is_sink_owner = (split == 0u && hw == 0u);
+    float m0 = is_sink_owner ? sinks[h_base + h0 + 0u] * LOG2E : -1.0e30;
+    float m1 = is_sink_owner ? sinks[h_base + h0 + 1u] * LOG2E : -1.0e30;
+    float m2 = is_sink_owner ? sinks[h_base + h0 + 2u] * LOG2E : -1.0e30;
+    float l0 = is_sink_owner ? 1.0 : 0.0;
+    float l1 = is_sink_owner ? 1.0 : 0.0;
+    float l2 = is_sink_owner ? 1.0 : 0.0;
+    vec4 o0 = vec4(0.0);
+    vec4 o1 = vec4(0.0);
+    vec4 o2 = vec4(0.0);
+
+    bool far_split = (pc.is_swa == 0u) && (pos_t >= pc.rel_extent) && (k_end <= pos_t - pc.rel_extent) && ((k_begin & 31u) == 0u);
+    uint k = k_begin + hw;
+
+#ifdef P36_BATCH
+    if (tok == 0u) {
+        ATTN_KV_BODY(cache_k, cache_v);
+    } else if (tok == 1u) {
+        ATTN_KV_BODY(cache_k1, cache_v1);
+    } else if (tok == 2u) {
+        ATTN_KV_BODY(cache_k2, cache_v2);
+    } else {
+        ATTN_KV_BODY(cache_k3, cache_v3);
+    }
+#else
+    ATTN_KV_BODY(cache_k, cache_v);
+#endif
+
+#ifdef KV_Q4
+    o0 = perm_from_pair(o0, is_odd);
+    o1 = perm_from_pair(o1, is_odd);
+    o2 = perm_from_pair(o2, is_odd);
+#endif
+
+    if (lane == 0u) {
+        sh_m[0][hw] = m0; sh_l[0][hw] = l0;
+        sh_m[1][hw] = m1; sh_l[1][hw] = l1;
+        sh_m[2][hw] = m2; sh_l[2][hw] = l2;
+    }
+
+    [[unroll]] for (uint hh = 0u; hh < 3u; hh++) {
+        sh_o[hw][lane] = (hh == 0u) ? o0 : ((hh == 1u) ? o1 : o2);
+        barrier();
+        if (hw == 0u) {
+            float ma = -1.0e30;
+            [[unroll]] for (uint i = 0u; i < 8u; i++) ma = max(ma, sh_m[hh][i]);
+            float la = 0.0;
+            vec4 oa = vec4(0.0);
+            [[unroll]] for (uint i = 0u; i < 8u; i++) {
+                float w = (sh_l[hh][i] > 0.0) ? exp2(sh_m[hh][i] - ma) : 0.0;
+                la += sh_l[hh][i] * w;
+                oa += sh_o[i][lane] * w;
+            }
+            uint h = h0 + hh;
+            if (n_splits_t == 1u) {
+                vec4 y = oa * (1.0 / la);
+                vec4 g = 1.0 / (1.0 + exp(-gate_buf[(h_base + h) * 32u + lane]));
+                out_buf[(h_base + h) * 32u + lane] = y * g;
+            } else {
+                /* PartBuf layout: [tok, n_head, part_splits/n_splits, 132] */
+#ifdef P36_BATCH
+                uint pbase = ((tok * pc.n_head * pc.part_splits) + h * n_splits_t + split) * 132u;
+#else
+                uint pbase = (h * n_splits_t + split) * 132u;
+#endif
+                if (lane == 0u) {
+                    part_buf[pbase + 0u] = ma;
+                    part_buf[pbase + 1u] = la;
+                }
+                part_buf[pbase + 4u + lane * 4u + 0u] = oa.x;
+                part_buf[pbase + 4u + lane * 4u + 1u] = oa.y;
+                part_buf[pbase + 4u + lane * 4u + 2u] = oa.z;
+                part_buf[pbase + 4u + lane * 4u + 3u] = oa.w;
+            }
+        }
+        if (hh < 2u) barrier();
+    }
+}

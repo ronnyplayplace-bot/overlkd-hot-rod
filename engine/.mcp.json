@@ -1,0 +1,11 @@
+{
+  "mcpServers": {
+    "mem0-local": {
+      "command": "/home/server/.local/share/mem0-local/venv/bin/python",
+      "args": ["/home/server/.local/share/mem0-local/server.py"],
+      "env": {
+        "MEM0_USER": "p36-opt-27b"
+      }
+    }
+  }
+}

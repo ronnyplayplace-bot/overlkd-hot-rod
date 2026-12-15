@@ -1,0 +1,45 @@
+#version 460
+
+#extension GL_EXT_control_flow_attributes : require
+
+/* Qwen4 PLE depthwise causal conv over time, per channel c of 4*2048:
+ *   out[t][c] = sum_{k=0..3} w[c][k] * seq[HIST + t - (3-k)*DIL][c]
+ * with kernel 4 and dilation = n-gram size (3), so HIST = 9 rows of history
+ * precede the chunk in seq.  The taps are summed k = 0..3 in order, as the
+ * reference builds them.  Then x += gated + silu(out).
+ * w is the BF16 [8192 channels][4 taps] file tensor, read as packed halves.
+ * Dispatch: (32, n_tok, 1), local_size_x = 256. */
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer Seq { float seq[]; };
+layout(set = 0, binding = 1) readonly buffer W { uint w[]; };
+layout(set = 0, binding = 2) readonly buffer Gated { float gated[]; };
+layout(set = 0, binding = 3) buffer X { float x[]; };
+
+layout(push_constant) uniform Push {
+    uint n_tok;
+    uint hist;
+    uint dil;
+} pc;
+
+const uint HC_DIM = 8192u;
+
+float bf16_at(uint idx) {
+    uint word = w[idx >> 1u];
+    uint bits = (idx & 1u) == 0u ? (word << 16u) : (word & 0xffff0000u);
+    return uintBitsToFloat(bits);
+}
+
+void main(void) {
+    uint c = gl_GlobalInvocationID.x;
+    uint t = gl_WorkGroupID.y;
+    float acc = 0.0;
+    [[unroll]] for (uint k = 0u; k < 4u; k++) {
+        uint row = pc.hist + t - (3u - k) * pc.dil;
+        float term = seq[row * HC_DIM + c] * bf16_at(c * 4u + k);
+        acc = (k == 0u) ? term : acc + term;
+    }
+    uint xi = t * HC_DIM + c;
+    x[xi] = x[xi] + (gated[xi] + acc / (1.0 + exp(-acc)));
+}

@@ -1,0 +1,185 @@
+#version 460
+/* BCQ q8r 1-row-per-WG (128 threads = 4 wave32s) GEMV for small-N, large-K decode
+ * (N <= 512, K >= 2048: hc_down_lo [260,8192], router [256,2048], k/v_proj [512,2048],
+ *  shared_gate/up [512,2048], in_proj_a/b [32,2048], shexp_gate [1,2048]).
+ * Launches N workgroups (8x higher CU occupancy than 8-rows/WG) with 4x fewer loop iterations
+ * and a tiny 4-float LDS reduction across the 4 wave32s.
+ * Must run with requiredSubgroupSize = 32. */
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_control_flow_attributes : require
+
+#ifndef BM
+#define BM 1
+#endif
+#ifndef RN
+#define RN 1
+#endif
+
+layout(local_size_x = 128) in;
+
+layout(std430, binding = 0) readonly buffer W4 { uvec4 w4[]; };
+layout(std430, binding = 0) readonly buffer W1 { uint  w1[]; };
+layout(std430, binding = 1) readonly restrict buffer X4 { vec4 x4[]; };
+layout(std430, binding = 2) buffer Y { float y[]; };
+#ifdef HC_LO
+layout(std430, binding = 3) writeonly buffer Inj { float inj[]; };
+#endif
+
+layout(push_constant) uniform PC {
+    uint base_w;
+    uint N, K, M;
+    uint sc_off_w;
+    uint lpr;
+    uint flags;
+} pc;
+
+shared float sh_sum[RN][BM][4];
+
+void main() {
+    const uint row0 = gl_WorkGroupID.x * uint(RN);
+    const uint m0   = gl_WorkGroupID.y * uint(BM);
+    if (row0 >= pc.N || m0 >= pc.M) return;
+
+    const uint lid = gl_LocalInvocationID.x;
+    const uint ng  = pc.K >> 7u; /* K / 128 */
+    const uint nl  = pc.K >> 4u; /* K / 16 (uvec4s per row) */
+    const uint k4  = pc.K >> 2u;
+    const uint bw4 = pc.base_w >> 2u;
+    const uint sc_base = pc.base_w + pc.sc_off_w;
+
+#if BM == 1 && RN == 1
+    const uint row = row0;
+    const uint row_w4 = bw4 + row * nl;
+    const uint xb_row = m0 * k4;
+
+    float acc = 0.0;
+    uint li = lid;
+    for (; li + 128u < nl; li += 256u) {
+        const uint li1 = li + 128u;
+        const uvec4 wA = w4[row_w4 + li];
+        const uint siA = row * ng + (li >> 3u);
+        const f16vec2 spA = unpackFloat2x16(w1[sc_base + (siA >> 1u)]);
+        const float scA = float((siA & 1u) == 0u ? spA.x : spA.y);
+        const uvec4 wB = w4[row_w4 + li1];
+        const uint siB = row * ng + (li1 >> 3u);
+        const f16vec2 spB = unpackFloat2x16(w1[sc_base + (siB >> 1u)]);
+        const float scB = float((siB & 1u) == 0u ? spB.x : spB.y);
+        const uint xbA = xb_row + (li << 2u);
+        acc += scA * (dot(vec4(unpack8(int(wA.x))), x4[xbA])
+                    + dot(vec4(unpack8(int(wA.y))), x4[xbA + 1u])
+                    + dot(vec4(unpack8(int(wA.z))), x4[xbA + 2u])
+                    + dot(vec4(unpack8(int(wA.w))), x4[xbA + 3u]));
+        const uint xbB = xb_row + (li1 << 2u);
+        acc += scB * (dot(vec4(unpack8(int(wB.x))), x4[xbB])
+                    + dot(vec4(unpack8(int(wB.y))), x4[xbB + 1u])
+                    + dot(vec4(unpack8(int(wB.z))), x4[xbB + 2u])
+                    + dot(vec4(unpack8(int(wB.w))), x4[xbB + 3u]));
+    }
+    if (li < nl) {
+        const uvec4 w = w4[row_w4 + li];
+        const uint si = row * ng + (li >> 3u);
+        const f16vec2 sp = unpackFloat2x16(w1[sc_base + (si >> 1u)]);
+        const float sc = float((si & 1u) == 0u ? sp.x : sp.y);
+        const uint xb = xb_row + (li << 2u);
+        acc += sc * (dot(vec4(unpack8(int(w.x))), x4[xb])
+                   + dot(vec4(unpack8(int(w.y))), x4[xb + 1u])
+                   + dot(vec4(unpack8(int(w.z))), x4[xb + 2u])
+                   + dot(vec4(unpack8(int(w.w))), x4[xb + 3u]));
+    }
+
+    acc += subgroupShuffleXor(acc, 16u);
+    acc += subgroupShuffleXor(acc, 8u);
+    acc += subgroupShuffleXor(acc, 4u);
+    acc += subgroupShuffleXor(acc, 2u);
+    acc += subgroupShuffleXor(acc, 1u);
+    if (gl_SubgroupInvocationID == 0u) sh_sum[0][0][gl_SubgroupID] = acc;
+    barrier();
+
+    if (lid == 0u) {
+        const float total = (sh_sum[0][0][0] + sh_sum[0][0][1]) + (sh_sum[0][0][2] + sh_sum[0][0][3]);
+#ifdef HC_LO
+        const float v = total * 0.25;
+        if (row < 256u) y[m0 * 256u + row] = v / (1.0 + exp(-v));
+        else inj[m0 * 4u + (row - 256u)] = v;
+#else
+        const uint idx = m0 * pc.N + row;
+        if ((pc.flags & 1u) != 0u) y[idx] += total;
+        else y[idx] = total;
+#endif
+    }
+#else
+    uint row_r[RN];
+    uint rw4[RN];
+    float acc[RN][BM];
+    [[unroll]] for (uint r = 0u; r < uint(RN); r++) {
+        row_r[r] = min(row0 + r, pc.N - 1u);
+        rw4[r] = bw4 + row_r[r] * nl;
+        [[unroll]] for (uint t = 0u; t < uint(BM); t++) acc[r][t] = 0.0;
+    }
+    uint xb_row[BM];
+    [[unroll]] for (uint t = 0u; t < uint(BM); t++) {
+        xb_row[t] = min(m0 + t, pc.M - 1u) * k4;
+    }
+    for (uint li = lid; li < nl; li += 128u) {
+        uvec4 w[RN];
+        float sc[RN];
+        const uint g = li >> 3u;
+        [[unroll]] for (uint r = 0u; r < uint(RN); r++) {
+            w[r] = w4[rw4[r] + li];
+            const uint si = row_r[r] * ng + g;
+            const f16vec2 sp = unpackFloat2x16(w1[sc_base + (si >> 1u)]);
+            sc[r] = float((si & 1u) == 0u ? sp.x : sp.y);
+        }
+        const uint li4 = li << 2u;
+        [[unroll]] for (uint t = 0u; t < uint(BM); t++) {
+            const uint xb = xb_row[t] + li4;
+            const vec4 x0 = x4[xb];
+            const vec4 x1 = x4[xb + 1u];
+            const vec4 x2 = x4[xb + 2u];
+            const vec4 x3 = x4[xb + 3u];
+            [[unroll]] for (uint r = 0u; r < uint(RN); r++) {
+                acc[r][t] += sc[r] * (dot(vec4(unpack8(int(w[r].x))), x0)
+                                    + dot(vec4(unpack8(int(w[r].y))), x1)
+                                    + dot(vec4(unpack8(int(w[r].z))), x2)
+                                    + dot(vec4(unpack8(int(w[r].w))), x3));
+            }
+        }
+    }
+
+    [[unroll]] for (uint r = 0u; r < uint(RN); r++) {
+        [[unroll]] for (uint t = 0u; t < uint(BM); t++) {
+            float a = acc[r][t];
+            a += subgroupShuffleXor(a, 16u);
+            a += subgroupShuffleXor(a, 8u);
+            a += subgroupShuffleXor(a, 4u);
+            a += subgroupShuffleXor(a, 2u);
+            a += subgroupShuffleXor(a, 1u);
+            if (gl_SubgroupInvocationID == 0u) sh_sum[r][t][gl_SubgroupID] = a;
+        }
+    }
+    barrier();
+
+    const uint total_out = uint(RN) * uint(BM);
+    if (lid < total_out) {
+        const uint r = lid / uint(BM);
+        const uint t = lid % uint(BM);
+        const uint row = row0 + r;
+        const uint m = m0 + t;
+        if (row < pc.N && m < pc.M) {
+            const float total = (sh_sum[r][t][0] + sh_sum[r][t][1]) + (sh_sum[r][t][2] + sh_sum[r][t][3]);
+#ifdef HC_LO
+            const float v = total * 0.25;
+            if (row < 256u) y[m * 256u + row] = v / (1.0 + exp(-v));
+            else inj[m * 4u + (row - 256u)] = v;
+#else
+            const uint idx = m * pc.N + row;
+            if ((pc.flags & 1u) != 0u) y[idx] += total;
+            else y[idx] = total;
+#endif
+        }
+    }
+#endif
+}

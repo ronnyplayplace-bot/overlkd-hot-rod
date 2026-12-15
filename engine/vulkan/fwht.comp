@@ -1,0 +1,57 @@
+#version 460
+
+/* Normalized Sylvester Walsh-Hadamard transform over each contiguous 1024
+ * element block of an f32 activation row: out = H x / sqrt(N).  The explicit
+ * sign vector is a separate elementwise multiply (signs_mul.comp), matching
+ * the reference graph.  One workgroup per (row, 1024-block); 256 threads own
+ * four elements each. */
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer Src {
+    float src[];
+};
+
+layout(set = 0, binding = 1) writeonly buffer Dst {
+    float dst[];
+};
+
+layout(push_constant) uniform Push {
+    uint  width;  /* elements per row */
+    float scale;  /* 1 / sqrt(1024) */
+} pc;
+
+const uint BLOCK = 1024u;
+
+shared float sh[BLOCK];
+
+void main(void) {
+    const uint block = gl_WorkGroupID.x;
+    const uint row   = gl_WorkGroupID.y;
+    const uint base  = row * pc.width + block * BLOCK;
+    const uint tid   = gl_LocalInvocationID.x;
+
+    for (uint k = 0; k < 4u; ++k) {
+        const uint i = tid * 4u + k;
+        sh[i] = src[base + i] * pc.scale;
+    }
+    barrier();
+
+    for (uint h = 1u; h < BLOCK; h <<= 1) {
+        for (uint k = 0; k < 4u; ++k) {
+            const uint i = tid * 4u + k;
+            if ((i & h) == 0u) {
+                const float a = sh[i];
+                const float b = sh[i + h];
+                sh[i]     = a + b;
+                sh[i + h] = a - b;
+            }
+        }
+        barrier();
+    }
+
+    for (uint k = 0; k < 4u; ++k) {
+        const uint i = tid * 4u + k;
+        dst[base + i] = sh[i];
+    }
+}

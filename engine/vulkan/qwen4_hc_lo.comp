@@ -1,0 +1,27 @@
+#version 460
+
+/* Qwen4 hyper-connection low-rank activation.
+ * li = W_down_inject @ xn has ld = 256 (+4 inject) values per token; both
+ * parts are scaled by 1/hc (hc = 4) as in the reference.  The first 256
+ * go through SiLU and feed W_up; the 4 inject values (one per stream) are
+ * kept for the combine step.  ld == 256 (output head mixer) has no inject.
+ * Dispatch: (n_tok, 1, 1), local_size_x = 256. */
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer Li { float li[]; };
+layout(set = 0, binding = 1) writeonly buffer Lo { float lo[]; };
+layout(set = 0, binding = 2) writeonly buffer Inject { float inject[]; };
+
+layout(push_constant) uniform Push {
+    uint ld;
+    uint n_tok;
+} pc;
+
+void main(void) {
+    uint t = gl_WorkGroupID.x;
+    uint j = gl_LocalInvocationID.x;
+    float a = li[t * pc.ld + j] * 0.25;
+    lo[t * 256u + j] = a / (1.0 + exp(-a));
+    if (pc.ld > 256u && j < 4u) inject[t * 4u + j] = li[t * pc.ld + 256u + j] * 0.25;
+}

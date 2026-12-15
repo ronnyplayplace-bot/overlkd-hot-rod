@@ -1,0 +1,34 @@
+#version 460
+
+/* Qwen4 hyper-connection combine: every stream adds the same block output,
+ * weighted by 2*sigmoid(inject[s]) (centred on 1, so a zero inject is a
+ * plain residual add).  mode == 1 instead initialises the 4 streams as
+ * copies of the token embedding (b), which is how the residual starts.
+ * Dispatch: (8, n_tok, 4 streams), local_size_x = 256. */
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) buffer X { float x[]; };
+layout(set = 0, binding = 1) readonly buffer B { float b[]; };
+layout(set = 0, binding = 2) readonly buffer Inject { float inject[]; };
+
+layout(push_constant) uniform Push {
+    uint n_tok;
+    uint mode;
+} pc;
+
+const uint N_EMBD = 2048u;
+
+void main(void) {
+    uint i = gl_GlobalInvocationID.x;
+    uint t = gl_WorkGroupID.y;
+    uint s = gl_WorkGroupID.z;
+    uint xi = (t * 4u + s) * N_EMBD + i;
+    float bv = b[t * N_EMBD + i];
+    if (pc.mode == 1u) {
+        x[xi] = bv;
+    } else {
+        float w = 2.0 * (1.0 / (1.0 + exp(-inject[t * 4u + s])));
+        x[xi] = x[xi] + bv * w;
+    }
+}

@@ -1,0 +1,124 @@
+/p36
+/p36-server
+/p36-bench
+/p36-perplexity
+/p36-agent
+/p36-eval
+/p36_test
+/p36_reference_test
+/p36_llama_test
+/p36-vk
+/p36-server-vk
+/p36-bench-vk
+/p36_test_vk
+/p36moe.gguf
+/SPEC.md
+/parity-report*
+/gguf/
+/gguf
+*.log
+/ds4/
+/llama.cpp/
+tests/__pycache__/
+*.o
+*.spv
+*.json
+!/opencode.json
+!/tests/test-vectors/*/llamacpp/*.llamacpp.json
+!/tests/test-vectors/*/manifest.json
+*.dSYM/
+/misc/
+.*.swp
+.DS_Store
+/.opencode-tmp
+/tests/p36_layer_probe
+/tests/p36_parity_report
+/tests/test_sampling
+/tests/test-vectors/local/
+/gguf-tools/quality-testing/local/
+p36_agent_test
+TODO.md
+
+/tests/test_prompt_prefix
+/tests/test_quality_api
+/tests/test_topk8
+/tests/test_attn_decode
+/tests/test_attn_prefill_qtile2
+/tests/test_norm_rope_kv
+/tests/test_attn_fa
+/tests/test_pq2_small
+/tests/test_matmul_q8
+/tests/test_moe_gate_up
+/tests/test_moe_down
+/Karpathy
+/karpathy/__pycache__/
+/.karpathy/
+
+# Working notes for the optimization effort: session logs, handoffs, raw
+# benchmark captures and the original roadmap.  These are a lab notebook for
+# one board, not engine documentation -- the conclusions worth keeping are
+# promoted into README.md, BC250.md and SPEEDUP.md instead.
+/.optimizations/
+
+# Local BC-250 launcher scripts.  These hardcode one machine's paths
+# (/home/server/p36-opt, /home/server/.p36/kv-cache), bind 0.0.0.0:8000 and
+# assume a specific thread count and KV budget, so they are deliberately not
+# part of the repository.  Keep your own copies untracked.
+/start-qwen36.sh
+/start-server.sh
+/start-server-bg.sh
+/stop-server.sh
+.infino/
+
+# mem0-local MCP server for this repo (see .local/share/mem0-local/README.md)
+!.mcp.json
+
+# Maestri canvas session/role state (AGENTS.md, CLAUDE.md, scratchpad per
+# spawned role) -- regenerated per session, not repo work product.
+/.maestri/
+
+# Raw per-run captures under the sustained-validation logs: numbered
+# .txt/.csv/.trace dumps, dmesg snapshots, and compiled probe binaries. The
+# curated scripts, patches, manifests and HANDOFF.md decision docs in the
+# same tree stay tracked.
+logs/bc250-sustained-20260918/*-validation/*.txt
+logs/bc250-sustained-20260918/*-validation/*.csv
+logs/bc250-sustained-20260918/*-validation/*.trace
+logs/bc250-sustained-20260918/*-validation/run-gpu-gates.sh
+logs/bc250-sustained-20260918/barrier-fix-*/*.txt
+logs/bc250-sustained-20260918/runs/
+logs/bc250-sustained-20260918/baseline/p36-bench
+logs/bc250-sustained-20260918/attn_parity
+logs/bc250-sustained-20260918/hadamard_parity
+logs/bc250-sustained-20260918/mmq_info
+logs/bc250-sustained-20260918/read_copy_bw
+logs/bc250-sustained-20260918/swiglu_hadamard_parity
+
+# Local sustained-rerun script: hardcodes this worktree's path, same as the
+# other local launcher scripts above.
+/run_sustained_rerun.sh
+/mmq_info
+/tui.py
+/scripts/p36_tui.py
+/logs/sustained_2min_thermal_log.csv
+scripts/__pycache__/
+__pycache__/
+
+# Machine-local launchers, scratch and salvage (hardcoded /home/server paths).
+*.pid
+*.bak-pre-opt
+/build-abliterated-p36.sh
+/start-qwen38.sh
+/start-subagent.sh
+/p36_vision_api.py
+/tmp_frame.png
+/double_prompt.txt
+/sample_repos.txt
+/experiments/
+/salvage/
+/tests/test_dense_iq3xxs_nx
+/tests/test_dense_iq1m_mmq
+/tests/test_web_state
+/tests/test_state_machine
+/tests/test_vk_state
+/tests/test_web_state

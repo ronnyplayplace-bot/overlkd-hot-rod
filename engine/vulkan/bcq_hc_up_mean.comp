@@ -1,0 +1,134 @@
+#version 460
+/* Fused Qwen4 HC up_proj (q8r [8192, 256]) + hc_mean for M=1..3 decode!
+ * Computes for each channel i in [0..2047] across all 4 streams s=0..3:
+ *   gate_s = dot(W_up[s*2048 + i, 0..255], lo[0..255])
+ *   out[i] = 0.25 * sum_{s=0..3} xn[s*2048 + i] * sigmoid(gate_s)
+ * Reads lo[256] ONCE into registers (16 lanes x 16 floats = 256 floats) and reuses
+ * it across all 4 streams (4x less X traffic, 0 q4_gate traffic, -80 dispatches & -80 barriers/tok).
+ * Dispatch: local_size_x = 256 (16 channels/WG, 16 lanes/channel), grid = (2048/16 = 128, M, 1).
+ * Must run with requiredSubgroupSize = 32. */
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_control_flow_attributes : require
+
+#ifndef BM
+#define BM 1
+#endif
+
+layout(local_size_x = 256) in;
+
+layout(std430, binding = 0) readonly buffer W4 { uvec4 w4[]; };
+layout(std430, binding = 0) readonly buffer W1 { uint  w1[]; };
+layout(std430, binding = 1) readonly restrict buffer Lo { vec4 lo4[]; }; /* [M, 256] */
+layout(std430, binding = 2) readonly restrict buffer Xn { float xn[]; }; /* [M, 8192] */
+layout(std430, binding = 3) writeonly buffer Out { float y[]; };         /* [M, 2048] */
+
+layout(push_constant) uniform PC {
+    uint base_w;
+    uint sc_off_w;
+    uint M;
+    uint _pad;
+} pc;
+
+const uint N_EMBD = 2048u;
+const uint K_DIM  = 256u;
+const uint NL     = 16u; /* 256 / 16 uvec4s per row */
+const uint NG     = 2u;  /* 256 / 128 scale groups per row */
+
+float read_scale(uint row, uint g) {
+    const uint si = row * NG + g;
+    const f16vec2 sp = unpackFloat2x16(w1[pc.base_w + pc.sc_off_w + (si >> 1u)]);
+    return float((si & 1u) == 0u ? sp.x : sp.y);
+}
+
+void main() {
+    const uint m0 = gl_WorkGroupID.y * uint(BM);
+    if (m0 >= pc.M) return;
+
+    const uint gtid = gl_WorkGroupID.x * 256u + gl_LocalInvocationID.x;
+    const uint i = gtid >> 4u;  /* 0..2047 */
+    const uint j = gtid & 15u;  /* 0..15 (1 uvec4 = 16 weights/lane) */
+    if (i >= N_EMBD) return;
+
+    const uint g  = j >> 3u; /* 0 for j=0..7, 1 for j=8..15 */
+    const uint bw4 = pc.base_w >> 2u;
+
+#if BM == 1
+    /* Load this lane's 16 floats of lo[m, j*16 .. j*16+15] ONCE for all 4 streams! */
+    const uint lb = m0 * (K_DIM >> 2u) + (j << 2u);
+    const vec4 x0 = lo4[lb];
+    const vec4 x1 = lo4[lb + 1u];
+    const vec4 x2 = lo4[lb + 2u];
+    const vec4 x3 = lo4[lb + 3u];
+    const uint xn_base = m0 * (4u * N_EMBD) + i;
+
+    float mean_acc = 0.0;
+    [[unroll]] for (uint s = 0u; s < 4u; s++) {
+        const uint row = s * N_EMBD + i;
+        const uvec4 w = w4[bw4 + row * NL + j];
+        const float sc = read_scale(row, g);
+        float a = sc * (dot(vec4(unpack8(int(w.x))), x0) +
+                        dot(vec4(unpack8(int(w.y))), x1) +
+                        dot(vec4(unpack8(int(w.z))), x2) +
+                        dot(vec4(unpack8(int(w.w))), x3));
+        a += subgroupShuffleXor(a, 8u);
+        a += subgroupShuffleXor(a, 4u);
+        a += subgroupShuffleXor(a, 2u);
+        a += subgroupShuffleXor(a, 1u);
+        if (j == 0u) {
+            mean_acc += xn[xn_base + s * N_EMBD] * (1.0 / (1.0 + exp(-a)));
+        }
+    }
+    if (j == 0u) {
+        y[m0 * N_EMBD + i] = mean_acc * 0.25;
+    }
+#else
+    /* Load lo[BM][4 vec4s] ONCE into registers, reuse across all 4 streams (4x less lo4 traffic,
+     * 100% bit-exact FP32 with BM=1). */
+    vec4 lx[BM][4];
+    float mean_acc[BM];
+    [[unroll]] for (uint t = 0u; t < uint(BM); t++) {
+        const uint m = min(m0 + t, pc.M - 1u);
+        const uint lb = m * (K_DIM >> 2u) + (j << 2u);
+        lx[t][0] = lo4[lb];
+        lx[t][1] = lo4[lb + 1u];
+        lx[t][2] = lo4[lb + 2u];
+        lx[t][3] = lo4[lb + 3u];
+        mean_acc[t] = 0.0;
+    }
+
+    [[unroll]] for (uint s = 0u; s < 4u; s++) {
+        const uint row = s * N_EMBD + i;
+        const uvec4 w = w4[bw4 + row * NL + j];
+        const float sc = read_scale(row, g);
+        const vec4 w0 = vec4(unpack8(int(w.x)));
+        const vec4 w1_ = vec4(unpack8(int(w.y)));
+        const vec4 w2 = vec4(unpack8(int(w.z)));
+        const vec4 w3 = vec4(unpack8(int(w.w)));
+        [[unroll]] for (uint t = 0u; t < uint(BM); t++) {
+            float a = sc * (dot(w0, lx[t][0]) +
+                            dot(w1_, lx[t][1]) +
+                            dot(w2, lx[t][2]) +
+                            dot(w3, lx[t][3]));
+            a += subgroupShuffleXor(a, 8u);
+            a += subgroupShuffleXor(a, 4u);
+            a += subgroupShuffleXor(a, 2u);
+            a += subgroupShuffleXor(a, 1u);
+            if (j == 0u) {
+                const uint m = m0 + t;
+                if (m < pc.M) {
+                    mean_acc[t] += xn[m * (4u * N_EMBD) + s * N_EMBD + i] * (1.0 / (1.0 + exp(-a)));
+                }
+            }
+        }
+    }
+    if (j == 0u) {
+        [[unroll]] for (uint t = 0u; t < uint(BM); t++) {
+            const uint m = m0 + t;
+            if (m < pc.M) y[m * N_EMBD + i] = mean_acc[t] * 0.25;
+        }
+    }
+#endif
+}

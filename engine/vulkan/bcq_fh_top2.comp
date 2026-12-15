@@ -1,0 +1,61 @@
+#version 460
+/* BCQ FlashHead final top-2 reduction: 1 workgroup of 256 threads reduces n_parts
+ * uvec4(v1, id1, v2, id2) entries -> out[4] = {id1, id2, floatBitsToUint(v1), floatBitsToUint(v2)}. */
+#extension GL_EXT_control_flow_attributes : require
+
+layout(local_size_x = 256) in;
+
+layout(std430, binding = 0) readonly buffer Part { uvec4 part[]; };
+layout(std430, binding = 1) writeonly buffer Out { uint  out4[]; };
+
+layout(push_constant) uniform PC {
+    uint n_parts;
+} pc;
+
+shared float sh_v1[256];
+shared uint  sh_i1[256];
+shared float sh_v2[256];
+shared uint  sh_i2[256];
+
+void merge_pair(inout float v1, inout uint i1, inout float v2, inout uint i2, float nv, uint ni) {
+    if (ni == 0xFFFFFFFFu) return;
+    if (nv > v1) {
+        v2 = v1; i2 = i1;
+        v1 = nv; i1 = ni;
+    } else if (nv > v2) {
+        v2 = nv; i2 = ni;
+    }
+}
+
+void main() {
+    const uint tid = gl_LocalInvocationID.x;
+    float v1 = -3.402823466e+38, v2 = -3.402823466e+38;
+    uint  i1 = 0xFFFFFFFFu,      i2 = 0xFFFFFFFFu;
+
+    for (uint k = tid; k < pc.n_parts; k += 256u) {
+        const uvec4 p = part[k];
+        merge_pair(v1, i1, v2, i2, uintBitsToFloat(p.x), p.y);
+        merge_pair(v1, i1, v2, i2, uintBitsToFloat(p.z), p.w);
+    }
+
+    sh_v1[tid] = v1; sh_i1[tid] = i1;
+    sh_v2[tid] = v2; sh_i2[tid] = i2;
+    barrier();
+
+    for (uint s = 128u; s > 0u; s >>= 1u) {
+        if (tid < s) {
+            merge_pair(v1, i1, v2, i2, sh_v1[tid + s], sh_i1[tid + s]);
+            merge_pair(v1, i1, v2, i2, sh_v2[tid + s], sh_i2[tid + s]);
+            sh_v1[tid] = v1; sh_i1[tid] = i1;
+            sh_v2[tid] = v2; sh_i2[tid] = i2;
+        }
+        barrier();
+    }
+
+    if (tid == 0u) {
+        out4[0] = i1;
+        out4[1] = i2;
+        out4[2] = floatBitsToUint(v1);
+        out4[3] = floatBitsToUint(v2);
+    }
+}

@@ -1,0 +1,52 @@
+#version 460
+/* BCQ FlashHead top-P cluster selector: 1 workgroup of 256 threads selects the top P
+ * cluster indices out of C <= 512 centroid scores using a bitonic sort in LDS. */
+#extension GL_EXT_control_flow_attributes : require
+
+layout(local_size_x = 256) in;
+
+layout(std430, binding = 0) readonly buffer Scores { float scores[]; };
+layout(std430, binding = 1) writeonly buffer TopP  { uint  top_c[];  };
+
+layout(push_constant) uniform PC {
+    uint C;   /* number of clusters (<= 512, power of 2 = 512) */
+    uint P;   /* number of top clusters to emit (e.g. 24 or 32) */
+} pc;
+
+shared float sh_v[512];
+shared uint  sh_i[512];
+
+void main() {
+    const uint tid = gl_LocalInvocationID.x;
+    const uint i0 = tid;
+    const uint i1 = tid + 256u;
+
+    sh_v[i0] = (i0 < pc.C) ? scores[i0] : -3.402823466e+38;
+    sh_i[i0] = i0;
+    sh_v[i1] = (i1 < pc.C) ? scores[i1] : -3.402823466e+38;
+    sh_i[i1] = i1;
+    barrier();
+
+    /* Bitonic sort descending over 512 elements (256 threads, 1 pair per thread per step) */
+    for (uint k = 2u; k <= 512u; k <<= 1u) {
+        for (uint j = k >> 1u; j > 0u; j >>= 1u) {
+            const uint ix = ((tid & ~(j - 1u)) << 1u) | (tid & (j - 1u));
+            const uint iy = ix | j;
+            const bool asc = (ix & k) != 0u; /* descending for first half, alternating */
+            const float vx = sh_v[ix];
+            const float vy = sh_v[iy];
+            const uint  px = sh_i[ix];
+            const uint  py = sh_i[iy];
+            const bool swap = asc ? (vx > vy) : (vx < vy);
+            if (swap) {
+                sh_v[ix] = vy; sh_i[ix] = py;
+                sh_v[iy] = vx; sh_i[iy] = px;
+            }
+            barrier();
+        }
+    }
+
+    if (tid < pc.P) {
+        top_c[tid] = sh_i[tid];
+    }
+}

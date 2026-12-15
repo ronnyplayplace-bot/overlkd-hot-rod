@@ -1,0 +1,165 @@
+#version 460
+
+/* Multi-row GPU candidate packer for stochastic speculative verification
+ * (and full-vocab MTP stochastic drafting).
+ *
+ * Output buffer layout (uint32 words):
+ *   hdr[r] = out_u[4*r + 0..3]:
+ *     [0] = floatBitsToUint(max_v)
+ *     [1] = floatBitsToUint(full_sum)   (valid when need_full_sum != 0)
+ *     [2] = count                       (> cap signals overflow -> host fallback)
+ *     [3] = uint(best_id)               (argmax token id, tie-break lower id)
+ *   ids_base  = 4 * rows
+ *   vals_base = 4 * rows + rows * cap
+ *   out_u[ids_base  + r * cap + k] = token id
+ *   out_u[vals_base + r * cap + k] = floatBitsToUint(raw logit)
+ *
+ * Passes:
+ *   0: per-workgroup (max_v, best_id) over each row -> part[row * groups + wg]
+ *   1: single WG per row reduces part -> hdr[row], resets count=0, full_sum=0
+ *   2: per-workgroup scan computes scaled = (v - max_v) / T, optionally sums
+ *      exp(scaled) -> part[row * groups + wg].x, and atomically compacts
+ *      entries with scaled > cut_scaled into out_u[ids/vals].
+ *   3: (only when need_full_sum != 0) reduces part sum -> hdr[row].full_sum.
+ */
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer Input { float x[]; };
+layout(set = 0, binding = 1) buffer Partials { uvec4 part[]; };
+layout(set = 0, binding = 2) buffer Output { uint out_u[]; };
+
+layout(push_constant) uniform Push {
+    uint  count;
+    uint  rows;
+    uint  groups;
+    uint  cap;
+    uint  pass;
+    uint  need_full_sum;
+    float temperature;
+    float cut_scaled;
+} pc;
+
+shared float sh_v[256];
+shared int   sh_i[256];
+
+bool better(float v, int i, float best_v, int best_i) {
+    return i >= 0 && (best_i < 0 || v > best_v || (v == best_v && i < best_i));
+}
+
+void main(void) {
+    uint lid = gl_LocalInvocationID.x;
+    uint row = gl_WorkGroupID.y;
+    if (row >= pc.rows) return;
+
+    if (pc.pass == 0u || pc.pass == 1u) {
+        float best_v = uintBitsToFloat(0xff800000u);
+        int   best_i = -1;
+        if (pc.pass == 0u) {
+            uint base = row * pc.count;
+            uint step = pc.groups * 256u;
+            for (uint i = gl_WorkGroupID.x * 256u + lid; i < pc.count; i += step) {
+                float v = x[base + i];
+                if (!(isnan(v) || isinf(v)) && better(v, int(i), best_v, best_i)) {
+                    best_v = v;
+                    best_i = int(i);
+                }
+            }
+        } else if (lid < pc.groups) {
+            uvec4 p = part[row * pc.groups + lid];
+            float v = uintBitsToFloat(p.x);
+            int   id = int(p.y);
+            if (better(v, id, best_v, best_i)) {
+                best_v = v;
+                best_i = id;
+            }
+        }
+        sh_v[lid] = best_v;
+        sh_i[lid] = best_i;
+        barrier();
+        for (uint s = 128u; s != 0u; s >>= 1u) {
+            if (lid < s) {
+                if (better(sh_v[lid + s], sh_i[lid + s], sh_v[lid], sh_i[lid])) {
+                    sh_v[lid] = sh_v[lid + s];
+                    sh_i[lid] = sh_i[lid + s];
+                }
+            }
+            barrier();
+        }
+        if (lid == 0u) {
+            if (pc.pass == 0u) {
+                part[row * pc.groups + gl_WorkGroupID.x] =
+                    uvec4(floatBitsToUint(sh_v[0]), uint(sh_i[0]), 0u, 0u);
+            } else {
+                out_u[4u * row + 0u] = floatBitsToUint(sh_v[0]);
+                out_u[4u * row + 1u] = 0u;
+                out_u[4u * row + 2u] = 0u;
+                out_u[4u * row + 3u] = uint(sh_i[0]);
+            }
+        }
+        return;
+    }
+
+    if (pc.pass == 2u) {
+        int best_i = int(out_u[4u * row + 3u]);
+        if (best_i < 0) {
+            if (pc.need_full_sum != 0u && lid == 0u) {
+                part[row * pc.groups + gl_WorkGroupID.x].x = 0u;
+            }
+            return;
+        }
+        float max_v = uintBitsToFloat(out_u[4u * row + 0u]);
+        uint  base  = row * pc.count;
+        uint  step  = pc.groups * 256u;
+        uint  ids_base  = 4u * pc.rows + row * pc.cap;
+        uint  vals_base = 4u * pc.rows + pc.rows * pc.cap + row * pc.cap;
+        float local_sum = 0.0;
+
+        for (uint i = gl_WorkGroupID.x * 256u + lid; i < pc.count; i += step) {
+            float v = x[base + i];
+            if (isnan(v) || isinf(v)) continue;
+            float scaled = (v - max_v) / pc.temperature;
+            if (pc.need_full_sum != 0u && scaled > -88.0) {
+                local_sum += exp(scaled);
+            }
+            if (scaled > pc.cut_scaled) {
+                if (out_u[4u * row + 2u] <= pc.cap) {
+                    uint slot = atomicAdd(out_u[4u * row + 2u], 1u);
+                    if (slot < pc.cap) {
+                        out_u[ids_base + slot] = i;
+                        out_u[vals_base + slot] = floatBitsToUint(v);
+                    }
+                }
+            }
+        }
+
+        if (pc.need_full_sum != 0u) {
+            sh_v[lid] = local_sum;
+            barrier();
+            for (uint s = 128u; s != 0u; s >>= 1u) {
+                if (lid < s) sh_v[lid] += sh_v[lid + s];
+                barrier();
+            }
+            if (lid == 0u) {
+                part[row * pc.groups + gl_WorkGroupID.x].x = floatBitsToUint(sh_v[0]);
+            }
+        }
+        return;
+    }
+
+    /* pass == 3: reduce full_sum across groups */
+    {
+        float s = 0.0;
+        if (lid < pc.groups) {
+            s = uintBitsToFloat(part[row * pc.groups + lid].x);
+        }
+        sh_v[lid] = s;
+        barrier();
+        for (uint st = 128u; st != 0u; st >>= 1u) {
+            if (lid < st) sh_v[lid] += sh_v[lid + st];
+            barrier();
+        }
+        if (lid == 0u) {
+            out_u[4u * row + 1u] = floatBitsToUint(sh_v[0]);
+        }
+    }
+}

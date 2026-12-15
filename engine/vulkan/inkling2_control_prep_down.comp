@@ -1,0 +1,123 @@
+#version 460
+
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_EXT_control_flow_attributes : require
+
+#ifndef P36_NTOK
+#define P36_NTOK 1
+#endif
+
+/* Fused decode (n_tok = 1..4) control_prep + loop_down matmul (1-way or 3-way Q/K/V):
+ *   h[t, j, row] = dot(W_down_j[row, 0..D-1], rms(cur[t, j])) + dot(W_down_j[row, D..2D-1], rms(msg[t, j]))
+ * Weights are F16 copies of the F32 GGUF tensors; F32 accumulation.
+ * Multi-row (P36_NTOK = 2..4) reads F16 weights once across P36_NTOK tokens.
+ * Dispatch: (rank = 64, n_way = 1 or 3, 1), local_size_x = 64 (1 wave64 per row, zero barriers). */
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer DownW0 { f16vec4 wd0[]; };
+layout(set = 0, binding = 1) readonly buffer Cur { vec4 cur[]; };
+layout(set = 0, binding = 2) readonly buffer Msg { vec4 msg[]; };
+layout(set = 0, binding = 3) writeonly buffer OutH { float h[]; };
+layout(set = 0, binding = 4) readonly buffer DownW1 { f16vec4 wd1[]; };
+layout(set = 0, binding = 5) readonly buffer DownW2 { f16vec4 wd2[]; };
+
+layout(push_constant) uniform Push {
+    uint n_embd;       /* 2304 */
+    uint cur_stride4;  /* vec4 stride between j=0,1,2 in cur (0 if shared) */
+    uint msg_stride4;  /* vec4 stride between j=0,1,2 in msg */
+    uint h_stride;     /* float stride between j=0,1,2 in h */
+#if P36_NTOK > 1
+    uint cur_tok_stride4;
+    uint msg_tok_stride4;
+    uint h_tok_stride;
+#endif
+} pc;
+
+void main(void) {
+    uint row = gl_WorkGroupID.x;
+    uint j = gl_WorkGroupID.y;
+    uint tid = gl_LocalInvocationID.x;
+    uint d4 = pc.n_embd >> 2u;      /* 576 = 9 * 64 */
+    uint w_base_c = row * (2u * d4);
+    uint w_base_m = w_base_c + d4;
+    uint c_base = j * pc.cur_stride4;
+    uint m_base = j * pc.msg_stride4;
+
+#if P36_NTOK == 1
+    float sum_cc = 0.0;
+    float sum_mm = 0.0;
+    float dot_c = 0.0;
+    float dot_m = 0.0;
+
+    if (j == 0u) {
+        [[unroll]] for (uint c = 0u; c < 9u; c++) {
+            uint idx = c * 64u + tid;
+            vec4 vc = cur[c_base + idx];
+            vec4 vm = msg[m_base + idx];
+            sum_cc += dot(vc, vc);
+            sum_mm += dot(vm, vm);
+            dot_c += dot(vc, vec4(wd0[w_base_c + idx]));
+            dot_m += dot(vm, vec4(wd0[w_base_m + idx]));
+        }
+    } else if (j == 1u) {
+        [[unroll]] for (uint c = 0u; c < 9u; c++) {
+            uint idx = c * 64u + tid;
+            vec4 vc = cur[c_base + idx];
+            vec4 vm = msg[m_base + idx];
+            sum_cc += dot(vc, vc);
+            sum_mm += dot(vm, vm);
+            dot_c += dot(vc, vec4(wd1[w_base_c + idx]));
+            dot_m += dot(vm, vec4(wd1[w_base_m + idx]));
+        }
+    } else {
+        [[unroll]] for (uint c = 0u; c < 9u; c++) {
+            uint idx = c * 64u + tid;
+            vec4 vc = cur[c_base + idx];
+            vec4 vm = msg[m_base + idx];
+            sum_cc += dot(vc, vc);
+            sum_mm += dot(vm, vm);
+            dot_c += dot(vc, vec4(wd2[w_base_c + idx]));
+            dot_m += dot(vm, vec4(wd2[w_base_m + idx]));
+        }
+    }
+
+    float inv_c = inversesqrt(subgroupAdd(sum_cc) / float(pc.n_embd) + 1.0e-6);
+    float inv_m = inversesqrt(subgroupAdd(sum_mm) / float(pc.n_embd) + 1.0e-6);
+    float total = subgroupAdd(dot_c) * inv_c + subgroupAdd(dot_m) * inv_m;
+
+    if (tid == 0u) {
+        h[j * pc.h_stride + row] = total;
+    }
+#else
+    float sum_cc[P36_NTOK];
+    float sum_mm[P36_NTOK];
+    float dot_c[P36_NTOK];
+    float dot_m[P36_NTOK];
+    [[unroll]] for (uint t = 0u; t < P36_NTOK; t++) {
+        sum_cc[t] = 0.0; sum_mm[t] = 0.0; dot_c[t] = 0.0; dot_m[t] = 0.0;
+    }
+
+#define CTRL_PD_LOOP(WBUF) do {     [[unroll]] for (uint c = 0u; c < 9u; c++) {         uint idx = c * 64u + tid;         vec4 wc = vec4(WBUF[w_base_c + idx]);         vec4 wm = vec4(WBUF[w_base_m + idx]);         [[unroll]] for (uint t = 0u; t < P36_NTOK; t++) {             vec4 vc = cur[t * pc.cur_tok_stride4 + c_base + idx];             vec4 vm = msg[t * pc.msg_tok_stride4 + m_base + idx];             sum_cc[t] += dot(vc, vc);             sum_mm[t] += dot(vm, vm);             dot_c[t] += dot(vc, wc);             dot_m[t] += dot(vm, wm);         }     } } while (false)
+
+    if (j == 0u) {
+        CTRL_PD_LOOP(wd0);
+    } else if (j == 1u) {
+        CTRL_PD_LOOP(wd1);
+    } else {
+        CTRL_PD_LOOP(wd2);
+    }
+
+    [[unroll]] for (uint t = 0u; t < P36_NTOK; t++) {
+        float inv_c = inversesqrt(subgroupAdd(sum_cc[t]) / float(pc.n_embd) + 1.0e-6);
+        float inv_m = inversesqrt(subgroupAdd(sum_mm[t]) / float(pc.n_embd) + 1.0e-6);
+        float total = subgroupAdd(dot_c[t]) * inv_c + subgroupAdd(dot_m[t]) * inv_m;
+        if (tid == 0u) {
+            h[t * pc.h_tok_stride + j * pc.h_stride + row] = total;
+        }
+    }
+#endif
+}

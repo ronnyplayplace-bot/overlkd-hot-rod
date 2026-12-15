@@ -1,0 +1,72 @@
+#version 450
+/* Build expert-grouped BM=64 tiles for BCQ MoE prefill on GPU (1 WG of 256 threads, zero host sync).
+ * Input:  topk_ids[M * top_k] (values in 0..255).
+ * Output: sorted_pairs[M * top_k] = (tok << 4u) | slot, grouped by expert 0..255;
+ *         tile_meta[t] = uvec4(exp_id, pair_start, pair_count (1..64), 0);
+ *         tile_hdr[0] = total_tiles. */
+layout(local_size_x = 256) in;
+
+layout(std430, binding = 0) readonly  buffer TK   { uint  topk_ids[]; };
+layout(std430, binding = 1) writeonly buffer SP   { uint  sorted_pairs[]; };
+layout(std430, binding = 2) writeonly buffer TM   { uvec4 tile_meta[]; };
+layout(std430, binding = 3) writeonly buffer THDR { uint  tile_hdr[]; };
+
+layout(push_constant) uniform PC {
+    uint M, top_k, n_experts, _pad;
+} pc;
+
+shared uint sh_cnt[256];
+shared uint sh_off[256];
+shared uint sh_toff[256];
+shared uint sh_cur[256];
+
+void main() {
+    const uint lid = gl_LocalInvocationID.x;
+    const uint n_pairs = pc.M * pc.top_k;
+
+    sh_cnt[lid] = 0u;
+    barrier();
+
+    for (uint i = lid; i < n_pairs; i += 256u) {
+        atomicAdd(sh_cnt[topk_ids[i]], 1u);
+    }
+    barrier();
+
+    const uint my_cnt = sh_cnt[lid];
+    const uint my_nt  = (my_cnt + 63u) >> 6u;
+    sh_off[lid]  = my_cnt;
+    sh_toff[lid] = my_nt;
+    barrier();
+
+    /* Inclusive Hillis-Steele prefix sum across 256 experts */
+    for (uint d = 1u; d < 256u; d <<= 1u) {
+        uint v_off  = (lid >= d) ? sh_off[lid - d]  : 0u;
+        uint v_toff = (lid >= d) ? sh_toff[lid - d] : 0u;
+        barrier();
+        sh_off[lid]  += v_off;
+        sh_toff[lid] += v_toff;
+        barrier();
+    }
+
+    const uint my_off  = sh_off[lid]  - my_cnt;
+    const uint my_toff = sh_toff[lid] - my_nt;
+    if (lid == 255u) tile_hdr[0] = sh_toff[255];
+    sh_cur[lid] = my_off;
+    barrier();
+
+    /* Scatter (tok << 4) | slot into expert-contiguous buckets */
+    for (uint i = lid; i < n_pairs; i += 256u) {
+        const uint e = topk_ids[i];
+        const uint pos = atomicAdd(sh_cur[e], 1u);
+        const uint tok = i / pc.top_k;
+        const uint slot = i - tok * pc.top_k;
+        sorted_pairs[pos] = (tok << 4u) | slot;
+    }
+
+    /* Emit up to ceil(cnt/64) tile descriptors for expert lid */
+    for (uint k = 0u; k < my_nt; k++) {
+        const uint p0 = my_off + (k << 6u);
+        const uint rem = my_cnt - (k << 6u);
+        tile_meta[my_toff + k] = uvec4(lid, p0, min(64u, rem), 0u);
+    }
+}

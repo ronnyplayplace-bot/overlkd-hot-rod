@@ -1,0 +1,20 @@
+#version 460
+/* Qwen4 MTP input broadcast-add:
+ * res_hc[(t * 4 + s) * D + d] += e_proj[t * D + d] for t in 0..n_tok-1, s in 0..3. */
+layout(local_size_x = 256) in;
+
+layout(std430, binding = 0) buffer ResHC { float res_hc[]; };
+layout(std430, binding = 1) readonly buffer EProj { float e_proj[]; };
+
+layout(push_constant) uniform PC {
+    uint n_tok;
+    uint D;
+} pc;
+
+void main() {
+    const uint d = gl_WorkGroupID.x * 256u + gl_LocalInvocationID.x;
+    const uint t = gl_WorkGroupID.y;
+    const uint s = gl_WorkGroupID.z;
+    if (d >= pc.D || t >= pc.n_tok || s >= 4u) return;
+    res_hc[(t * 4u + s) * pc.D + d] += e_proj[t * pc.D + d];
+}

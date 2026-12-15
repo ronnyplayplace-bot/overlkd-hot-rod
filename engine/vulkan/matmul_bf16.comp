@@ -1,0 +1,113 @@
+#version 460
+
+#extension GL_EXT_control_flow_attributes : require
+
+/* Dense bf16 matvec.  One workgroup cooperatively reduces each output row.
+ * Loading packed bf16 pairs avoids fetching every weight word twice. */
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer Weights {
+    uint w[];
+};
+
+layout(set = 0, binding = 1) readonly buffer Input {
+    float x[];
+};
+
+layout(set = 0, binding = 2) writeonly buffer Output {
+    float y[];
+};
+
+layout(push_constant) uniform Push {
+    uint in_dim;
+    uint out_dim;
+    uint n_tok;
+    float scale;
+} pc;
+
+#ifdef P36_BF16_TOK
+/* Prefill build: one workgroup serves P36_BF16_TOK tokens of a row, so the
+ * weight row is loaded once for all of them and the grid shrinks by that
+ * factor.  Each (row, token) keeps the single-token build's arithmetic in the
+ * same lane order and the same 256-way tree, so every output is bit-identical.
+ *
+ * The one-token build is latency bound, not bandwidth bound: a 2304-wide row
+ * leaves each lane ~9 MACs between two 8-step barrier reductions.  Inkling
+ * bf16 tensors are exactly this shape (attn_rel 2304x384, attn_sink_proj
+ * 2304x24), 48 times per chunk, which measured 9.4% of GSQ prefill. */
+const uint TOK = uint(P36_BF16_TOK);
+shared float partial[TOK][256];
+
+void main(void) {
+    uint out_row = gl_WorkGroupID.x;
+    uint tok0 = gl_WorkGroupID.y * TOK;
+    if (out_row >= pc.out_dim || tok0 >= pc.n_tok) return;
+    uint lane = gl_LocalInvocationID.x;
+    uint wbase = out_row * pc.in_dim;
+    uint pair_count = (pc.in_dim + 1u) >> 1u;
+    uint last = pc.n_tok - 1u;
+    /* A token slot past n_tok re-reads the last token; it is not stored. */
+    uint xbase[TOK];
+    float acc[TOK];
+    for (uint t = 0u; t < TOK; t++) {
+        xbase[t] = min(tok0 + t, last) * pc.in_dim;
+        acc[t] = 0.0;
+    }
+    for (uint pair = lane; pair < pair_count; pair += 256u) {
+        uint i = pair << 1u;
+        uint packed = w[(wbase + i) >> 1u];
+        float w0 = uintBitsToFloat((packed & 0xffffu) << 16u);
+        float w1 = uintBitsToFloat(packed & 0xffff0000u);
+        bool live1 = i + 1u < pc.in_dim;
+        [[unroll]] for (uint t = 0u; t < TOK; t++) {
+            acc[t] = fma(w0, x[xbase[t] + i], acc[t]);
+            if (live1)
+                acc[t] = fma(w1, x[xbase[t] + i + 1u], acc[t]);
+        }
+    }
+
+    for (uint t = 0u; t < TOK; t++) partial[t][lane] = acc[t];
+    barrier();
+    for (uint stride = 128u; stride != 0u; stride >>= 1u) {
+        if (lane < stride)
+            for (uint t = 0u; t < TOK; t++) partial[t][lane] += partial[t][lane + stride];
+        barrier();
+    }
+    if (lane == 0u)
+        for (uint t = 0u; t < TOK; t++)
+            if (tok0 + t < pc.n_tok)
+                y[(tok0 + t) * pc.out_dim + out_row] = partial[t][0] * pc.scale;
+}
+#else
+shared float partial[256];
+
+void main(void) {
+    uint out_row = gl_WorkGroupID.x;
+    uint tok = gl_WorkGroupID.y;
+    if (out_row >= pc.out_dim || tok >= pc.n_tok) return;
+    uint lane = gl_LocalInvocationID.x;
+    uint wbase = out_row * pc.in_dim;
+    uint xbase = tok * pc.in_dim;
+    uint pair_count = (pc.in_dim + 1u) >> 1u;
+    float acc = 0.0;
+    for (uint pair = lane; pair < pair_count; pair += 256u) {
+        uint i = pair << 1u;
+        uint packed = w[(wbase + i) >> 1u];
+        float w0 = uintBitsToFloat((packed & 0xffffu) << 16u);
+        float w1 = uintBitsToFloat(packed & 0xffff0000u);
+        acc = fma(w0, x[xbase + i], acc);
+        if (i + 1u < pc.in_dim)
+            acc = fma(w1, x[xbase + i + 1u], acc);
+    }
+
+    partial[lane] = acc;
+    barrier();
+    for (uint stride = 128u; stride != 0u; stride >>= 1u) {
+        if (lane < stride) partial[lane] += partial[lane + stride];
+        barrier();
+    }
+    if (lane == 0u)
+        y[tok * pc.out_dim + out_row] = partial[0] * pc.scale;
+}
+#endif

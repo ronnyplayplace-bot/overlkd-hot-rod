@@ -1,0 +1,80 @@
+#version 460
+
+#extension GL_EXT_control_flow_attributes : require
+
+/* Pass 2 of expert-major Inkling-2-Mini MoE down decode:
+ * Reduces 8 pre-weighted expert outputs [n_used, out_dim] (73.7 KiB, L2-resident)
+ * and fuses ffn_post_conv (kernel=4 depthwise conv) + scaled residual add.
+ * Dispatch: (out_dim / 64, 1, 1), local_size_x = 64. */
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer ExpertOut { float xin[]; };
+layout(set = 0, binding = 1) writeonly buffer Output { float y[]; };
+layout(set = 0, binding = 2) readonly buffer ConvW { vec4 cw[]; };
+layout(set = 0, binding = 3) buffer ConvState { float cs[]; };
+layout(set = 0, binding = 4) readonly buffer Res { float res[]; };
+#ifdef P36_BATCH
+layout(set = 0, binding = 5) buffer ConvState1 { float cs1[]; };
+layout(set = 0, binding = 6) buffer ConvState2 { float cs2[]; };
+layout(set = 0, binding = 7) buffer ConvState3 { float cs3[]; };
+#endif
+
+layout(push_constant) uniform Push {
+    uint out_dim;
+    uint n_used;
+    float inv_scale;
+    uint xin_off;
+    uint y_off;
+    uint res_off;
+#ifdef P36_BATCH
+    uint active_mask;
+#endif
+} pc;
+
+void main(void) {
+    uint c = gl_GlobalInvocationID.x;
+    if (c >= pc.out_dim) return;
+#ifdef P36_BATCH
+    uint t = gl_WorkGroupID.y;
+    if ((pc.active_mask & (1u << t)) == 0u) return;
+    uint xoff = t * pc.n_used * pc.out_dim;
+    uint roff = t * pc.out_dim;
+    float my_x3 = 0.0;
+    for (uint s = 0u; s < pc.n_used; s++) {
+        my_x3 += xin[xoff + s * pc.out_dim + c];
+    }
+    vec4 kw = cw[c];
+    float s0, s1, s2;
+    if (t == 0u) {
+        s0 = cs[c]; s1 = cs[pc.out_dim + c]; s2 = cs[2u * pc.out_dim + c];
+        cs[c] = s1; cs[pc.out_dim + c] = s2; cs[2u * pc.out_dim + c] = my_x3;
+    } else if (t == 1u) {
+        s0 = cs1[c]; s1 = cs1[pc.out_dim + c]; s2 = cs1[2u * pc.out_dim + c];
+        cs1[c] = s1; cs1[pc.out_dim + c] = s2; cs1[2u * pc.out_dim + c] = my_x3;
+    } else if (t == 2u) {
+        s0 = cs2[c]; s1 = cs2[pc.out_dim + c]; s2 = cs2[2u * pc.out_dim + c];
+        cs2[c] = s1; cs2[pc.out_dim + c] = s2; cs2[2u * pc.out_dim + c] = my_x3;
+    } else {
+        s0 = cs3[c]; s1 = cs3[pc.out_dim + c]; s2 = cs3[2u * pc.out_dim + c];
+        cs3[c] = s1; cs3[pc.out_dim + c] = s2; cs3[2u * pc.out_dim + c] = my_x3;
+    }
+    float conv_acc = s0 * kw.x + s1 * kw.y + s2 * kw.z + my_x3 * kw.w;
+    y[roff + c] = (my_x3 + conv_acc) * pc.inv_scale + res[roff + c];
+#else
+    float my_x3 = 0.0;
+    for (uint s = 0u; s < pc.n_used; s++) {
+        my_x3 += xin[pc.xin_off + s * pc.out_dim + c];
+    }
+
+    vec4 kw = cw[c];
+    float s0 = cs[c];
+    float s1 = cs[pc.out_dim + c];
+    float s2 = cs[2u * pc.out_dim + c];
+    float conv_acc = s0 * kw.x + s1 * kw.y + s2 * kw.z + my_x3 * kw.w;
+    y[pc.y_off + c] = (my_x3 + conv_acc) * pc.inv_scale + res[pc.res_off + c];
+    cs[c] = s1;
+    cs[pc.out_dim + c] = s2;
+    cs[2u * pc.out_dim + c] = my_x3;
+#endif
+}

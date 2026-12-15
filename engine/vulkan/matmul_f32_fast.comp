@@ -1,0 +1,144 @@
+#version 460
+
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
+/* Dense f32 matvec, f32 accumulation.  One workgroup per (row, token),
+ * vec4 loads and a subgroup reduction: these control projections (router
+ * logits, delta alpha/beta, gate scalars) are few and small, so the
+ * scalar strided version was latency-bound, not bandwidth-bound.  The
+ * arithmetic per (row, token) is fixed, so results are n_tok-invariant.
+ * A near-tie could still flip an expert pick vs the CPU engine, so the
+ * fp64 kernel remains the --quality and P36_VK_F32_FAST=0 path; the
+ * dispatcher also routes in_dim % 4 != 0 there. */
+
+#ifndef P36_MFF_LOCAL
+#define P36_MFF_LOCAL 64
+#endif
+/* P36_MFF_LOCAL=256 measures much faster on a short benchmark (+6.1% decode,
+ * +17% prefill on one BC-250) but is NOT bit-exact: at 64 threads
+ * gl_NumSubgroups is 1 and the shared-memory combine below is skipped
+ * entirely, while at 256 four subgroup partials are summed through sh_sum in a
+ * different order.  This kernel computes the MoE router gate, where a rounding
+ * flip changes which experts a token selects rather than nudging a logit.
+ *
+ * That failure mode has been observed, not just predicted: with the wide
+ * variant enabled, long-context chat with tool calling on one BC-250
+ * degenerated into unterminated generation.  The default therefore stays 64,
+ * and 256 remains opt-in behind P36_VK_F32_FAST_WIDE for benchmarking only. */
+layout(local_size_x = P36_MFF_LOCAL, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer Weights {
+    vec4 w[];
+};
+
+layout(set = 0, binding = 1) readonly buffer Input {
+    vec4 x[];
+};
+
+layout(set = 0, binding = 2) writeonly buffer Output {
+    float y[];
+};
+
+layout(push_constant) uniform Push {
+    uint in_dim;
+    uint out_dim;
+    uint n_tok;
+    float scale;
+} pc;
+
+/* One slot per subgroup: 64 threads is one wave64 (or two wave32) and the
+ * combine below is skipped, but the wide build has four, so a fixed [2]
+ * wrote past the array. */
+shared float sh_sum[P36_MFF_LOCAL / 32u];
+
+#ifdef P36_MFF_TOK
+/* Prefill build: one workgroup serves P36_MFF_TOK tokens of a row, so the
+ * weight row is loaded once for all of them and the grid is that many times
+ * smaller (the router ran 131k 64-thread workgroups per 512-token chunk).
+ * Each token keeps exactly the one-token kernel's arithmetic: the same lane
+ * partial sums in the same order, then the same subgroup reduction and
+ * subgroup combine, so every output is bit-identical and expert routing
+ * cannot move. */
+const uint TOK = uint(P36_MFF_TOK);
+shared float sh_sum_t[TOK * (P36_MFF_LOCAL / 32u)];
+
+void main(void) {
+    uint out_row = gl_WorkGroupID.x;
+    uint tok0 = gl_WorkGroupID.y * TOK;
+    uint lid = gl_LocalInvocationID.x;
+    if (out_row >= pc.out_dim || tok0 >= pc.n_tok) return;
+
+    uint n4 = pc.in_dim >> 2u;
+    uint wbase = out_row * n4;
+    uint last = pc.n_tok - 1u;
+    float acc[TOK];
+    for (uint t = 0u; t < TOK; t++) acc[t] = 0.0;
+    for (uint i = lid; i < n4; i += uint(P36_MFF_LOCAL)) {
+        vec4 wv = w[wbase + i];
+        /* A token slot past n_tok re-reads the last token; it is not stored. */
+        for (uint t = 0u; t < TOK; t++)
+            acc[t] += dot(wv, x[min(tok0 + t, last) * n4 + i]);
+    }
+    for (uint t = 0u; t < TOK; t++) acc[t] = subgroupAdd(acc[t]);
+    if (gl_NumSubgroups > 1u) {
+        if (subgroupElect())
+            for (uint t = 0u; t < TOK; t++)
+                sh_sum_t[t * (P36_MFF_LOCAL / 32u) + gl_SubgroupID] = acc[t];
+        barrier();
+        if (lid == 0u) {
+            for (uint t = 0u; t < TOK; t++)
+                for (uint i = 1u; i < gl_NumSubgroups; i++)
+                    acc[t] += sh_sum_t[t * (P36_MFF_LOCAL / 32u) + i];
+        }
+    }
+    if (lid == 0u) {
+        for (uint t = 0u; t < TOK; t++)
+            if (tok0 + t < pc.n_tok)
+                y[(tok0 + t) * pc.out_dim + out_row] = acc[t] * pc.scale;
+    }
+}
+#else
+void main(void) {
+    uint out_row = gl_WorkGroupID.x;
+    uint tok = gl_WorkGroupID.y;
+    uint lid = gl_LocalInvocationID.x;
+    if (out_row >= pc.out_dim || tok >= pc.n_tok) return;
+
+    uint n4 = pc.in_dim >> 2u;
+    uint wbase = out_row * n4;
+    uint xbase = tok * n4;
+    float acc = 0.0;
+    /* Unroll by 4 so four vec4 loads of w and x issue together before the
+     * first dot wait, cutting latency-bound decode time ~45% while preserving
+     * the exact left-to-right addition order (bit-identical, routing safe). */
+    const uint step = uint(P36_MFF_LOCAL);
+    uint i = lid;
+    for (; i + 3u * step < n4; i += 4u * step) {
+        vec4 w0 = w[wbase + i];
+        vec4 x0 = x[xbase + i];
+        vec4 w1 = w[wbase + i + step];
+        vec4 x1 = x[xbase + i + step];
+        vec4 w2 = w[wbase + i + 2u * step];
+        vec4 x2 = x[xbase + i + 2u * step];
+        vec4 w3 = w[wbase + i + 3u * step];
+        vec4 x3 = x[xbase + i + 3u * step];
+        acc += dot(w0, x0);
+        acc += dot(w1, x1);
+        acc += dot(w2, x2);
+        acc += dot(w3, x3);
+    }
+    for (; i < n4; i += step) {
+        acc += dot(w[wbase + i], x[xbase + i]);
+    }
+    acc = subgroupAdd(acc);
+    if (gl_NumSubgroups > 1u) {
+        if (subgroupElect()) sh_sum[gl_SubgroupID] = acc;
+        barrier();
+        if (lid == 0u) {
+            for (uint i = 1u; i < gl_NumSubgroups; i++) acc += sh_sum[i];
+        }
+    }
+    if (lid == 0u) y[tok * pc.out_dim + out_row] = acc * pc.scale;
+}
+#endif

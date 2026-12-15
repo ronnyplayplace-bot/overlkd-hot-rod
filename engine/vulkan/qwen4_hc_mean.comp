@@ -1,0 +1,33 @@
+#version 460
+
+#extension GL_EXT_control_flow_attributes : require
+
+/* Qwen4 hyper-connection mix: the block input is the mean over the 4
+ * normalised streams, each element gated by sigmoid(W_up @ lo).
+ *   out[t][i] = 0.25 * sum_s xn[t][s*2048+i] * sigmoid(gate[t][s*2048+i])
+ * Streams are summed in order s = 0..3 to match the reference.
+ * Dispatch: (8, n_tok, 1), local_size_x = 256. */
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer Xn { float xn[]; };
+layout(set = 0, binding = 1) readonly buffer Gate { float gate[]; };
+layout(set = 0, binding = 2) writeonly buffer Out { float y[]; };
+
+layout(push_constant) uniform Push {
+    uint n_tok;
+} pc;
+
+const uint N_EMBD = 2048u;
+
+void main(void) {
+    uint i = gl_GlobalInvocationID.x;
+    uint t = gl_WorkGroupID.y;
+    uint base = t * 4u * N_EMBD + i;
+    float acc = 0.0;
+    [[unroll]] for (uint s = 0u; s < 4u; s++) {
+        float g = gate[base + s * N_EMBD];
+        acc += xn[base + s * N_EMBD] * (1.0 / (1.0 + exp(-g)));
+    }
+    y[t * N_EMBD + i] = acc * 0.25;
+}

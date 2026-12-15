@@ -1,0 +1,332 @@
+#version 450
+/* BCQ production dense GEMV/GEMM (Y[m, r] = sum_k W[r, k] * X[m, k]).
+ * Compiled per codec with -DCODEC=:
+ *   6 = nf4b (XCOAL LAYOUT=1, 4.125 bpw, packed f16 scales, 16-entry f16 codebook in CB[0..15])
+ *   7 = q6r  (XCOAL LAYOUT=1, 6.125 bpw, signed -31..31 biased +32, packed f16 scales)
+ *   8 = q8r  (row-major signed int8, 8.125 bpw, packed f16 scales)
+ * X is pre-converted (and WHT-32 rotated when needed) F16 [M, K], read as uvec4 (8 halves).
+ * Must run with requiredSubgroupSize = 32. */
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_control_flow_attributes : require
+
+#ifndef CODEC
+#define CODEC 6
+#endif
+#ifndef BM
+#define BM 1
+#endif
+#ifndef RN
+#define RN 1
+#endif
+
+layout(local_size_x = 256) in;
+
+layout(std430, binding = 0) readonly buffer W4 { uvec4 w4[]; };
+layout(std430, binding = 0) readonly buffer W2 { uvec2 w2[]; };
+layout(std430, binding = 0) readonly buffer W1 { uint  w1[]; };
+layout(std430, binding = 1) readonly restrict buffer X4 { uvec4 x4[]; };
+layout(std430, binding = 2) buffer Y { float y[]; };
+layout(std430, binding = 3) readonly buffer CB { uint cb[]; };
+
+layout(push_constant) uniform PC {
+    uint base_w;    /* matrix base offset in w1[] words (multiple of 16) */
+    uint N, K, M;
+    uint hi_off_w;  /* offset from base_w in u32 words (q6r only) */
+    uint sc_off_w;  /* offset from base_w in u32 words (packed f16 scales) */
+    uint lpr;       /* lanes per row: XCOAL LPR (32 or 16) for nf4b/q6r; 32 or 16 for q8r */
+    uint flags;     /* bit 0: accumulate into Y (Y += out) instead of overwrite */
+} pc;
+
+float read_scale_f16(uint row, uint g, uint ng) {
+    const uint si = row * ng + g;
+    const f16vec2 sp = unpackFloat2x16(w1[pc.base_w + pc.sc_off_w + (si >> 1u)]);
+    return float((si & 1u) == 0u ? sp.x : sp.y);
+}
+
+void main() {
+    const uint m0 = gl_WorkGroupID.y * uint(BM);
+    if (m0 >= pc.M) return;
+
+    const uint LPR = pc.lpr; /* power of 2 <= 32 (8, 16, or 32) */
+    const uint gtid = gl_WorkGroupID.x * 256u + gl_LocalInvocationID.x;
+    const uint row_base = (gtid / LPR) * uint(RN);
+    const uint j = gtid % LPR;
+    if (row_base >= pc.N) return;
+
+    const uint ng = pc.K >> 7u; /* K / 128 */
+    const uint k8 = pc.K >> 3u;
+#if CODEC == 7 && RN > 1
+    /* Unused when RN=1 */
+#endif
+    const uint row = row_base;
+    float acc[BM];
+    [[unroll]] for (uint tm = 0u; tm < uint(BM); tm++) acc[tm] = 0.0;
+
+#if CODEC == 8
+    /* q8r: row-major signed int8, 16 weights per 128-bit uvec4 load */
+    const uint nl = pc.K >> 4u; /* K / 16 */
+    const uint row_w4 = (pc.base_w >> 2u) + row * nl;
+    for (uint li = j; li < nl; li += LPR) {
+        const uvec4 w = w4[row_w4 + li];
+        const float sc = read_scale_f16(row, li >> 3u, ng);
+        f16vec2 wv[8];
+        [[unroll]] for (uint q = 0u; q < 4u; q++) {
+            const int wi = int(w[q]);
+            wv[q * 2u]      = f16vec2(float16_t(bitfieldExtract(wi, 0, 8)),  float16_t(bitfieldExtract(wi, 8, 8)));
+            wv[q * 2u + 1u] = f16vec2(float16_t(bitfieldExtract(wi, 16, 8)), float16_t(bitfieldExtract(wi, 24, 8)));
+        }
+        [[unroll]] for (uint tm = 0u; tm < uint(BM); tm++) {
+            const uint m = m0 + tm;
+            if (m < pc.M) {
+                const uint xb8 = m * k8;
+                const uvec4 x0 = x4[xb8 + li * 2u];
+                const uvec4 x1 = x4[xb8 + li * 2u + 1u];
+                f16vec2 a0 = f16vec2(0.0hf), a1 = f16vec2(0.0hf);
+                a0 = fma(wv[0], unpackFloat2x16(x0.x), a0);
+                a1 = fma(wv[1], unpackFloat2x16(x0.y), a1);
+                a0 = fma(wv[2], unpackFloat2x16(x0.z), a0);
+                a1 = fma(wv[3], unpackFloat2x16(x0.w), a1);
+                a0 = fma(wv[4], unpackFloat2x16(x1.x), a0);
+                a1 = fma(wv[5], unpackFloat2x16(x1.y), a1);
+                a0 = fma(wv[6], unpackFloat2x16(x1.z), a0);
+                a1 = fma(wv[7], unpackFloat2x16(x1.w), a1);
+                acc[tm] += sc * (float(a0.x) + float(a0.y) + float(a1.x) + float(a1.y));
+            }
+        }
+    }
+#elif CODEC == 6
+    /* nf4b: XCOAL LAYOUT=1, WPL=32, XPL=4 */
+    const uint cbreg = cb[gl_SubgroupInvocationID & 15u];
+    const uint nl = pc.K >> 5u;
+    const uint T = nl / LPR;
+    const uint row_w4 = (pc.base_w >> 2u) + row * nl;
+    for (uint t = 0u; t < T; t++) {
+        const uint li = t * LPR + j;
+        const uvec4 w = w4[row_w4 + li];
+        const float sc = read_scale_f16(row, li >> 2u, ng);
+        f16vec2 wv[16];
+        [[unroll]] for (uint q = 0u; q < 4u; q++) {
+            [[unroll]] for (uint s = 0u; s < 4u; s++) {
+                wv[q * 4u + s] = f16vec2(
+                    unpackFloat2x16(subgroupShuffle(cbreg, (w[q] >> (4u * s)) & 15u)).x,
+                    unpackFloat2x16(subgroupShuffle(cbreg, (w[q] >> (16u + 4u * s)) & 15u)).x);
+            }
+        }
+        [[unroll]] for (uint tm = 0u; tm < uint(BM); tm++) {
+            const uint m = m0 + tm;
+            if (m < pc.M) {
+                const uint xb8 = m * k8;
+                f16vec2 a[4] = f16vec2[4](f16vec2(0.0hf), f16vec2(0.0hf), f16vec2(0.0hf), f16vec2(0.0hf));
+                [[unroll]] for (uint q = 0u; q < 4u; q++) {
+                    const uvec4 xv = x4[xb8 + (t * 4u + q) * LPR + j];
+                    [[unroll]] for (uint s = 0u; s < 4u; s++) {
+                        a[s] = fma(wv[q * 4u + s], unpackFloat2x16(xv[s]), a[s]);
+                    }
+                }
+                acc[tm] += sc * (float(a[0].x) + float(a[0].y) + float(a[1].x) + float(a[1].y)
+                               + float(a[2].x) + float(a[2].y) + float(a[3].x) + float(a[3].y));
+            }
+        }
+    }
+#elif CODEC == 7
+    /* q6r: XCOAL LAYOUT=1, WPL=32, XPL=4, lo4 in w4 + hi2 in 1 uvec2 (64-bit) load */
+    const uint nl = pc.K >> 5u;
+    const uint T = nl / LPR;
+    const uint row_w4 = (pc.base_w >> 2u) + row * nl;
+    const uint row_hi2 = ((pc.base_w + pc.hi_off_w) >> 1u) + row * nl;
+#if BM == 1
+    const uint xb8 = m0 * k8;
+    const f16vec2 bias = f16vec2(-1056.0hf);
+    uint t = 0u;
+    for (; t + 1u < T; t += 2u) {
+        /* Software-pipeline 2 K-tiles so both DRAM weight loads fly in parallel */
+        const uint li0 = t * LPR + j;
+        const uint li1 = li0 + LPR;
+        const uvec4 wA  = w4[row_w4 + li0];
+        const uvec2 hvA = w2[row_hi2 + li0];
+        const float scA = read_scale_f16(row, li0 >> 2u, ng);
+        const uvec4 wB  = w4[row_w4 + li1];
+        const uvec2 hvB = w2[row_hi2 + li1];
+        const float scB = read_scale_f16(row, li1 >> 2u, ng);
+
+        f16vec2 aA[4] = f16vec2[4](f16vec2(0.0hf), f16vec2(0.0hf), f16vec2(0.0hf), f16vec2(0.0hf));
+        [[unroll]] for (uint q = 0u; q < 4u; q++) {
+            const uvec4 xv = x4[xb8 + (t * 4u + q) * LPR + j];
+            const uint wq = wA[q];
+            const uint hw = (q < 2u) ? hvA.x : hvA.y;
+            const uint h = ((q & 1u) != 0u) ? (hw >> 8u) : hw;
+            const f16vec2 w0 = unpackFloat2x16(( wq         & 0x000F000Fu) | ((h << 4u) & 0x00300030u) | 0x64006400u) + bias;
+            const f16vec2 w1 = unpackFloat2x16(((wq >>  4u) & 0x000F000Fu) | ((h << 2u) & 0x00300030u) | 0x64006400u) + bias;
+            const f16vec2 w2_ = unpackFloat2x16(((wq >>  8u) & 0x000F000Fu) | ( h        & 0x00300030u) | 0x64006400u) + bias;
+            const f16vec2 w3 = unpackFloat2x16(((wq >> 12u) & 0x000F000Fu) | ((h >> 2u) & 0x00300030u) | 0x64006400u) + bias;
+            aA[0] = fma(w0, unpackFloat2x16(xv.x), aA[0]);
+            aA[1] = fma(w1, unpackFloat2x16(xv.y), aA[1]);
+            aA[2] = fma(w2_, unpackFloat2x16(xv.z), aA[2]);
+            aA[3] = fma(w3, unpackFloat2x16(xv.w), aA[3]);
+        }
+        acc[0] += scA * (float(aA[0].x) + float(aA[0].y) + float(aA[1].x) + float(aA[1].y)
+                       + float(aA[2].x) + float(aA[2].y) + float(aA[3].x) + float(aA[3].y));
+
+        f16vec2 aB[4] = f16vec2[4](f16vec2(0.0hf), f16vec2(0.0hf), f16vec2(0.0hf), f16vec2(0.0hf));
+        [[unroll]] for (uint q = 0u; q < 4u; q++) {
+            const uvec4 xv = x4[xb8 + ((t + 1u) * 4u + q) * LPR + j];
+            const uint wq = wB[q];
+            const uint hw = (q < 2u) ? hvB.x : hvB.y;
+            const uint h = ((q & 1u) != 0u) ? (hw >> 8u) : hw;
+            const f16vec2 w0 = unpackFloat2x16(( wq         & 0x000F000Fu) | ((h << 4u) & 0x00300030u) | 0x64006400u) + bias;
+            const f16vec2 w1 = unpackFloat2x16(((wq >>  4u) & 0x000F000Fu) | ((h << 2u) & 0x00300030u) | 0x64006400u) + bias;
+            const f16vec2 w2_ = unpackFloat2x16(((wq >>  8u) & 0x000F000Fu) | ( h        & 0x00300030u) | 0x64006400u) + bias;
+            const f16vec2 w3 = unpackFloat2x16(((wq >> 12u) & 0x000F000Fu) | ((h >> 2u) & 0x00300030u) | 0x64006400u) + bias;
+            aB[0] = fma(w0, unpackFloat2x16(xv.x), aB[0]);
+            aB[1] = fma(w1, unpackFloat2x16(xv.y), aB[1]);
+            aB[2] = fma(w2_, unpackFloat2x16(xv.z), aB[2]);
+            aB[3] = fma(w3, unpackFloat2x16(xv.w), aB[3]);
+        }
+        acc[0] += scB * (float(aB[0].x) + float(aB[0].y) + float(aB[1].x) + float(aB[1].y)
+                       + float(aB[2].x) + float(aB[2].y) + float(aB[3].x) + float(aB[3].y));
+    }
+    if (t < T) {
+        const uint li = t * LPR + j;
+        const uvec4 w = w4[row_w4 + li];
+        const uvec2 hv = w2[row_hi2 + li];
+        const float sc = read_scale_f16(row, li >> 2u, ng);
+        f16vec2 a[4] = f16vec2[4](f16vec2(0.0hf), f16vec2(0.0hf), f16vec2(0.0hf), f16vec2(0.0hf));
+        [[unroll]] for (uint q = 0u; q < 4u; q++) {
+            const uvec4 xv = x4[xb8 + (t * 4u + q) * LPR + j];
+            const uint wq = w[q];
+            const uint hw = (q < 2u) ? hv.x : hv.y;
+            const uint h = ((q & 1u) != 0u) ? (hw >> 8u) : hw;
+            const f16vec2 w0 = unpackFloat2x16(( wq         & 0x000F000Fu) | ((h << 4u) & 0x00300030u) | 0x64006400u) + bias;
+            const f16vec2 w1 = unpackFloat2x16(((wq >>  4u) & 0x000F000Fu) | ((h << 2u) & 0x00300030u) | 0x64006400u) + bias;
+            const f16vec2 w2_ = unpackFloat2x16(((wq >>  8u) & 0x000F000Fu) | ( h        & 0x00300030u) | 0x64006400u) + bias;
+            const f16vec2 w3 = unpackFloat2x16(((wq >> 12u) & 0x000F000Fu) | ((h >> 2u) & 0x00300030u) | 0x64006400u) + bias;
+            a[0] = fma(w0, unpackFloat2x16(xv.x), a[0]);
+            a[1] = fma(w1, unpackFloat2x16(xv.y), a[1]);
+            a[2] = fma(w2_, unpackFloat2x16(xv.z), a[2]);
+            a[3] = fma(w3, unpackFloat2x16(xv.w), a[3]);
+        }
+        acc[0] += sc * (float(a[0].x) + float(a[0].y) + float(a[1].x) + float(a[1].y)
+                      + float(a[2].x) + float(a[2].y) + float(a[3].x) + float(a[3].y));
+    }
+#else
+    /* 2-way pipelined streaming q6r BM>1: bit-exact a[4] parity with BM=1 */
+    uint xb_row[BM];
+    [[unroll]] for (uint tm = 0u; tm < uint(BM); tm++) {
+        xb_row[tm] = min(m0 + tm, pc.M - 1u) * k8;
+    }
+    const f16vec2 bias = f16vec2(-1056.0hf);
+    uint t = 0u;
+    for (; t + 1u < T; t += 2u) {
+        const uint li0 = t * LPR + j;
+        const uint li1 = li0 + LPR;
+        const uvec4 wA  = w4[row_w4 + li0];
+        const uvec2 hvA = w2[row_hi2 + li0];
+        const float scA = read_scale_f16(row, li0 >> 2u, ng);
+        const uvec4 wB  = w4[row_w4 + li1];
+        const uvec2 hvB = w2[row_hi2 + li1];
+        const float scB = read_scale_f16(row, li1 >> 2u, ng);
+
+        f16vec2 aA[BM][4];
+        [[unroll]] for (uint tm = 0u; tm < uint(BM); tm++) {
+            aA[tm][0] = f16vec2(0.0hf); aA[tm][1] = f16vec2(0.0hf);
+            aA[tm][2] = f16vec2(0.0hf); aA[tm][3] = f16vec2(0.0hf);
+        }
+        [[unroll]] for (uint q = 0u; q < 4u; q++) {
+            const uint wq = wA[q];
+            const uint hw = (q < 2u) ? hvA.x : hvA.y;
+            const uint h = ((q & 1u) != 0u) ? (hw >> 8u) : hw;
+            const f16vec2 w0 = unpackFloat2x16(( wq         & 0x000F000Fu) | ((h << 4u) & 0x00300030u) | 0x64006400u) + bias;
+            const f16vec2 w1 = unpackFloat2x16(((wq >>  4u) & 0x000F000Fu) | ((h << 2u) & 0x00300030u) | 0x64006400u) + bias;
+            const f16vec2 w2_ = unpackFloat2x16(((wq >>  8u) & 0x000F000Fu) | ( h        & 0x00300030u) | 0x64006400u) + bias;
+            const f16vec2 w3 = unpackFloat2x16(((wq >> 12u) & 0x000F000Fu) | ((h >> 2u) & 0x00300030u) | 0x64006400u) + bias;
+            const uint xoff = (t * 4u + q) * LPR + j;
+            [[unroll]] for (uint tm = 0u; tm < uint(BM); tm++) {
+                const uvec4 xv = x4[xb_row[tm] + xoff];
+                aA[tm][0] = fma(w0, unpackFloat2x16(xv.x), aA[tm][0]);
+                aA[tm][1] = fma(w1, unpackFloat2x16(xv.y), aA[tm][1]);
+                aA[tm][2] = fma(w2_, unpackFloat2x16(xv.z), aA[tm][2]);
+                aA[tm][3] = fma(w3, unpackFloat2x16(xv.w), aA[tm][3]);
+            }
+        }
+        [[unroll]] for (uint tm = 0u; tm < uint(BM); tm++) {
+            acc[tm] += scA * (float(aA[tm][0].x) + float(aA[tm][0].y) + float(aA[tm][1].x) + float(aA[tm][1].y)
+                            + float(aA[tm][2].x) + float(aA[tm][2].y) + float(aA[tm][3].x) + float(aA[tm][3].y));
+        }
+
+        f16vec2 aB[BM][4];
+        [[unroll]] for (uint tm = 0u; tm < uint(BM); tm++) {
+            aB[tm][0] = f16vec2(0.0hf); aB[tm][1] = f16vec2(0.0hf);
+            aB[tm][2] = f16vec2(0.0hf); aB[tm][3] = f16vec2(0.0hf);
+        }
+        [[unroll]] for (uint q = 0u; q < 4u; q++) {
+            const uint wq = wB[q];
+            const uint hw = (q < 2u) ? hvB.x : hvB.y;
+            const uint h = ((q & 1u) != 0u) ? (hw >> 8u) : hw;
+            const f16vec2 w0 = unpackFloat2x16(( wq         & 0x000F000Fu) | ((h << 4u) & 0x00300030u) | 0x64006400u) + bias;
+            const f16vec2 w1 = unpackFloat2x16(((wq >>  4u) & 0x000F000Fu) | ((h << 2u) & 0x00300030u) | 0x64006400u) + bias;
+            const f16vec2 w2_ = unpackFloat2x16(((wq >>  8u) & 0x000F000Fu) | ( h        & 0x00300030u) | 0x64006400u) + bias;
+            const f16vec2 w3 = unpackFloat2x16(((wq >> 12u) & 0x000F000Fu) | ((h >> 2u) & 0x00300030u) | 0x64006400u) + bias;
+            const uint xoff = ((t + 1u) * 4u + q) * LPR + j;
+            [[unroll]] for (uint tm = 0u; tm < uint(BM); tm++) {
+                const uvec4 xv = x4[xb_row[tm] + xoff];
+                aB[tm][0] = fma(w0, unpackFloat2x16(xv.x), aB[tm][0]);
+                aB[tm][1] = fma(w1, unpackFloat2x16(xv.y), aB[tm][1]);
+                aB[tm][2] = fma(w2_, unpackFloat2x16(xv.z), aB[tm][2]);
+                aB[tm][3] = fma(w3, unpackFloat2x16(xv.w), aB[tm][3]);
+            }
+        }
+        [[unroll]] for (uint tm = 0u; tm < uint(BM); tm++) {
+            acc[tm] += scB * (float(aB[tm][0].x) + float(aB[tm][0].y) + float(aB[tm][1].x) + float(aB[tm][1].y)
+                            + float(aB[tm][2].x) + float(aB[tm][2].y) + float(aB[tm][3].x) + float(aB[tm][3].y));
+        }
+    }
+    if (t < T) {
+        const uint li = t * LPR + j;
+        const uvec4 w = w4[row_w4 + li];
+        const uvec2 hv = w2[row_hi2 + li];
+        const float sc = read_scale_f16(row, li >> 2u, ng);
+        f16vec2 a[BM][4];
+        [[unroll]] for (uint tm = 0u; tm < uint(BM); tm++) {
+            a[tm][0] = f16vec2(0.0hf); a[tm][1] = f16vec2(0.0hf);
+            a[tm][2] = f16vec2(0.0hf); a[tm][3] = f16vec2(0.0hf);
+        }
+        [[unroll]] for (uint q = 0u; q < 4u; q++) {
+            const uint wq = w[q];
+            const uint hw = (q < 2u) ? hv.x : hv.y;
+            const uint h = ((q & 1u) != 0u) ? (hw >> 8u) : hw;
+            const f16vec2 w0 = unpackFloat2x16(( wq         & 0x000F000Fu) | ((h << 4u) & 0x00300030u) | 0x64006400u) + bias;
+            const f16vec2 w1 = unpackFloat2x16(((wq >>  4u) & 0x000F000Fu) | ((h << 2u) & 0x00300030u) | 0x64006400u) + bias;
+            const f16vec2 w2_ = unpackFloat2x16(((wq >>  8u) & 0x000F000Fu) | ( h        & 0x00300030u) | 0x64006400u) + bias;
+            const f16vec2 w3 = unpackFloat2x16(((wq >> 12u) & 0x000F000Fu) | ((h >> 2u) & 0x00300030u) | 0x64006400u) + bias;
+            const uint xoff = (t * 4u + q) * LPR + j;
+            [[unroll]] for (uint tm = 0u; tm < uint(BM); tm++) {
+                const uvec4 xv = x4[xb_row[tm] + xoff];
+                a[tm][0] = fma(w0, unpackFloat2x16(xv.x), a[tm][0]);
+                a[tm][1] = fma(w1, unpackFloat2x16(xv.y), a[tm][1]);
+                a[tm][2] = fma(w2_, unpackFloat2x16(xv.z), a[tm][2]);
+                a[tm][3] = fma(w3, unpackFloat2x16(xv.w), a[tm][3]);
+            }
+        }
+        [[unroll]] for (uint tm = 0u; tm < uint(BM); tm++) {
+            acc[tm] += sc * (float(a[tm][0].x) + float(a[tm][0].y) + float(a[tm][1].x) + float(a[tm][1].y)
+                           + float(a[tm][2].x) + float(a[tm][2].y) + float(a[tm][3].x) + float(a[tm][3].y));
+        }
+    }
+#endif
+#endif
+
+    [[unroll]] for (uint tm = 0u; tm < uint(BM); tm++) {
+        const uint m = m0 + tm;
+        if (m < pc.M) {
+            float a = acc[tm];
+            for (uint o = LPR >> 1u; o > 0u; o >>= 1u) a += subgroupShuffleXor(a, o);
+            if (j == 0u) {
+                const uint idx = m * pc.N + row;
+                if ((pc.flags & 1u) != 0u) y[idx] += a;
+                else y[idx] = a;
+            }
+        }
+    }
+}

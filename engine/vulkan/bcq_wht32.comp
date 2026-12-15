@@ -1,0 +1,40 @@
+#version 450
+/* BCQ activation prep: F32 [M, K] -> F16 [M, K] with optional random-sign WHT-32 in-register.
+ * One wave32 subgroup processes one 32-element block of one row. */
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+
+layout(local_size_x = 256) in;
+
+layout(std430, binding = 0) readonly  buffer XIn  { float x_in[]; };
+layout(std430, binding = 1) readonly  buffer Sgn  { uint  signs[]; };
+layout(std430, binding = 2) writeonly buffer XOut { uint  x_out[]; }; /* packed f16vec2 */
+
+layout(push_constant) uniform PC {
+    uint M, K, do_rot, signs_off;
+} pc;
+
+void main() {
+    const uint lane = gl_SubgroupInvocationID;
+    const uint blk_global = gl_GlobalInvocationID.x >> 5u;
+    const uint n_blk = pc.K >> 5u;
+    const uint row = blk_global / n_blk;
+    const uint blk = blk_global % n_blk;
+    if (row >= pc.M) return;
+
+    float v = x_in[row * pc.K + (blk << 5u) + lane];
+    if (pc.do_rot != 0u) {
+        const uint sw = signs[pc.signs_off + blk];
+        v *= (((sw >> lane) & 1u) != 0u) ? 1.0 : -1.0;
+        for (uint bit = 1u; bit < 32u; bit <<= 1u) {
+            float o = subgroupShuffleXor(v, bit);
+            v = ((lane & bit) == 0u) ? (v + o) : (o - v);
+        }
+        v *= 0.1767766952966369; /* 1 / sqrt(32) */
+    }
+    float v_odd = subgroupShuffleXor(v, 1u);
+    if ((lane & 1u) == 0u) {
+        x_out[row * (pc.K >> 1u) + (blk << 4u) + (lane >> 1u)] = packHalf2x16(vec2(v, v_odd));
+    }
+}

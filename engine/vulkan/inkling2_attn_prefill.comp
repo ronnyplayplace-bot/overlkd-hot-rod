@@ -1,0 +1,274 @@
+#version 460
+
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_clustered : require
+#extension GL_EXT_control_flow_attributes : require
+
+/* BQ=16 Inkling-2-Mini GQA-3 FlashAttention prefill (head_dim=128, BK=32, 512 threads).
+ * 16 half-waves of 32 lanes = 16 query tokens/WG, 2 WGs/CU (28.2 KB LDS, 64 VGPRs, 1024 threads/CU).
+ * Halves KV DRAM reads, FETCH_TILE work, and DECODE_RAW vs BQ=8 while keeping exact dot8 + pv8. */
+
+layout(local_size_x = 512, local_size_y = 1, local_size_z = 1) in;
+
+#define BQ 16u
+#define WG_SIZE 512u
+#define ROWS_PER_HW 2u
+
+#ifdef KV_Q4
+#define KV_WORDS 20u
+/* Fast exact Q4_1 -> packed uvec2(f16x2, f16x2) via IEEE-754 0x64006400 (1024.0h) magic bias. */
+uvec2 kvq4_u2(uint w, uint sm, uint lane) {
+    uint nibs = w >> ((lane & 1u) * 16u);
+    uint p01 = (nibs & 0x000fu) | ((nibs & 0x00f0u) << 12u) | 0x64006400u;
+    uint p23 = ((nibs >> 8u) & 0x000fu) | ((nibs & 0xf000u) << 4u) | 0x64006400u;
+    f16vec2 dm = unpackFloat2x16(sm);
+    f16vec2 d = f16vec2(dm.x), m = f16vec2(dm.y);
+    const f16vec2 b = f16vec2(1024.0hf);
+    f16vec2 lo = fma(unpackFloat2x16(p01) - b, d, m);
+    f16vec2 hi = fma(unpackFloat2x16(p23) - b, d, m);
+    return uvec2(packFloat2x16(lo), packFloat2x16(hi));
+}
+#define KV_ELEM uint
+#define KV_RAW uvec2
+#define KV_RAW_ZERO uvec2(0u)
+#define LOAD_RAW(BUF, hb) uvec2(BUF[(hb) + (lane >> 1u)], BUF[(hb) + 16u + (lane >> 3u)])
+#define DECODE_U2(u) kvq4_u2((u).x, (u).y, lane)
+#elif defined(KV_Q8)
+#define KV_WORDS 34u
+uvec2 kvq8_u2(uint w, uint sw, uint lane) {
+    float d = unpackHalf2x16(sw >> (16u * ((lane >> 3u) & 1u))).x;
+    vec4 v = vec4(float(bitfieldExtract(int(w), 0, 8)), float(bitfieldExtract(int(w), 8, 8)),
+                  float(bitfieldExtract(int(w), 16, 8)), float(bitfieldExtract(int(w), 24, 8))) * d;
+    return uvec2(packFloat2x16(f16vec2(v.xy)), packFloat2x16(f16vec2(v.zw)));
+}
+#define KV_ELEM uint
+#define KV_RAW uvec2
+#define KV_RAW_ZERO uvec2(0u)
+#define LOAD_RAW(BUF, hb) uvec2(BUF[(hb) + lane], BUF[(hb) + 32u + (lane >> 4u)])
+#define DECODE_U2(u) kvq8_u2((u).x, (u).y, lane)
+#else
+#define KV_WORDS 32u
+#define KV_ELEM f16vec4
+#define KV_RAW f16vec4
+#define KV_RAW_ZERO f16vec4(0.0)
+#define LOAD_RAW(BUF, hb) BUF[(hb) + lane]
+#define DECODE_U2(u) uvec2(packFloat2x16((u).xy), packFloat2x16((u).zw))
+#endif
+
+layout(set = 0, binding = 0) readonly buffer QBuf { vec4 q_buf[]; };
+layout(set = 0, binding = 1) readonly buffer RBuf { float r_buf[]; };
+layout(set = 0, binding = 2) readonly buffer RelBias { float rel_bias[]; };
+layout(set = 0, binding = 3) readonly buffer Sinks { float sinks[]; };
+layout(set = 0, binding = 4) readonly buffer GateBuf { vec4 gate_buf[]; };
+layout(set = 0, binding = 5) readonly buffer CacheK { KV_ELEM cache_k[]; };
+layout(set = 0, binding = 6) readonly buffer CacheV { KV_ELEM cache_v[]; };
+layout(set = 0, binding = 7) writeonly buffer OutBuf { vec4 out_buf[]; };
+layout(set = 0, binding = 8) readonly buffer NewK { KV_ELEM new_k[]; };
+layout(set = 0, binding = 9) readonly buffer NewV { KV_ELEM new_v[]; };
+
+layout(push_constant) uniform Push {
+    uint n_head;
+    uint n_head_kv;
+    uint n_tok;
+    uint pos0;
+    uint kv_cap;
+    uint is_swa;
+    uint rel_extent;
+    float scale;
+} pc;
+
+const uint BK = 32u;
+const uint RB_ROWS = 48u;    /* 32 + 16 */
+const uint K_STRIDE2 = 33u;  /* 32 * 33 uvec2 = 8448 B */
+const uint RB_STRIDE = 17u;  /* 48 * 17 u32 = 3264 B < P (16 * 32 * 2 u32 = 4096 B) */
+const float LOG2E = 1.4426950408889634;
+const float NEG = -1.0e30;
+
+/* Total LDS = 8448 + 4096 + 12288 + 3072 = 27904 B (< 32 KB -> 2 WGs/CU = 1024 threads/CU!) */
+shared uvec2 sh_kv[BK * K_STRIDE2];
+shared uint sh_rbp[BQ * BK * 2u];
+shared uvec4 sh_q[BQ][3][16];
+shared float sh_r[BQ][3][16];
+
+float dot8(uvec4 q, uint k0, uint k1, uint k2, uint k3) {
+    f16vec2 a = fma(unpackFloat2x16(q.y), unpackFloat2x16(k1), unpackFloat2x16(q.x) * unpackFloat2x16(k0));
+    f16vec2 b = fma(unpackFloat2x16(q.w), unpackFloat2x16(k3), unpackFloat2x16(q.z) * unpackFloat2x16(k2));
+    return (float(a.x) + float(a.y)) + (float(b.x) + float(b.y));
+}
+
+void main(void) {
+    uint kvh = gl_WorkGroupID.x;
+    uint t0 = gl_WorkGroupID.y * BQ;
+    uint tid = gl_LocalInvocationID.x;
+    uint hw = tid >> 5u;       /* 0..15: query token within tile */
+    uint lane = tid & 31u;     /* key within tile (scores) / 4 output dims (P.V) */
+    uint t = t0 + hw;
+    bool active_t = (t < pc.n_tok);
+
+    uint h0 = kvh * 3u;
+    uint q_pos = pc.pos0 + t;
+    float q_scale = pc.scale * LOG2E;
+
+    [[unroll]] for (uint hh = 0u; hh < 3u; hh++) {
+        vec4 qv = active_t ? q_buf[(t * pc.n_head + h0 + hh) * 32u + lane] * q_scale : vec4(0.0);
+        uint w0 = packFloat2x16(f16vec2(qv.xy));
+        uint w1 = packFloat2x16(f16vec2(qv.zw));
+        if ((lane & 1u) == 0u) { sh_q[hw][hh][lane >> 1u].x = w0; sh_q[hw][hh][lane >> 1u].y = w1; }
+        else                   { sh_q[hw][hh][lane >> 1u].z = w0; sh_q[hw][hh][lane >> 1u].w = w1; }
+        if (lane < 16u)
+            sh_r[hw][hh][lane] = active_t ? r_buf[(t * pc.n_head + h0 + hh) * 16u + lane] * LOG2E : 0.0;
+    }
+
+    float m0 = active_t ? sinks[t * pc.n_head + h0 + 0u] * LOG2E : NEG;
+    float m1 = active_t ? sinks[t * pc.n_head + h0 + 1u] * LOG2E : NEG;
+    float m2 = active_t ? sinks[t * pc.n_head + h0 + 2u] * LOG2E : NEG;
+    float l0 = active_t ? 1.0 : 0.0;
+    float l1 = active_t ? 1.0 : 0.0;
+    float l2 = active_t ? 1.0 : 0.0;
+    vec4 o0 = vec4(0.0);
+    vec4 o1 = vec4(0.0);
+    vec4 o2 = vec4(0.0);
+
+    uint t_last = min(t0 + BQ - 1u, pc.n_tok - 1u);
+    uint k_end_tile = pc.pos0 + t_last + 1u;
+    uint k_min_tile = (pc.is_swa != 0u && (pc.pos0 + t0) >= pc.rel_extent)
+                    ? (pc.pos0 + t0 - pc.rel_extent + 1u) : 0u;
+    uint my_k_start = (pc.is_swa != 0u && q_pos >= pc.rel_extent)
+                    ? (q_pos - pc.rel_extent + 1u) : 0u;
+    uint mask = pc.kv_cap - 1u;
+    uint q_pos0 = pc.pos0 + t0;
+
+    KV_RAW pk[ROWS_PER_HW], pv[ROWS_PER_HW];
+#define FETCH_TILE(KB) \
+    if (pc.is_swa == 0u) { \
+        uint blk_base = (((KB) >> 5u) * pc.n_head_kv + kvh) * 32u * KV_WORDS; \
+        [[unroll]] for (uint r = 0u; r < ROWS_PER_HW; r++) { \
+            uint row = hw + r * BQ; \
+            uint k_idx = (KB) + row; \
+            pk[r] = KV_RAW_ZERO; pv[r] = KV_RAW_ZERO; \
+            if (k_idx < k_end_tile) { \
+                uint kv_base = blk_base + row * KV_WORDS; \
+                pk[r] = LOAD_RAW(cache_k, kv_base); \
+                pv[r] = LOAD_RAW(cache_v, kv_base); \
+            } \
+        } \
+    } else { \
+        [[unroll]] for (uint r = 0u; r < ROWS_PER_HW; r++) { \
+            uint k_idx = (KB) + hw + r * BQ; \
+            pk[r] = KV_RAW_ZERO; pv[r] = KV_RAW_ZERO; \
+            if (k_idx < k_end_tile) { \
+                if (k_idx >= pc.pos0) { \
+                    uint kv_base = ((k_idx - pc.pos0) * pc.n_head_kv + kvh) * KV_WORDS; \
+                    pk[r] = LOAD_RAW(new_k, kv_base); \
+                    pv[r] = LOAD_RAW(new_v, kv_base); \
+                } else { \
+                    uint slot = k_idx & mask; \
+                    uint kv_base = (slot * pc.n_head_kv + kvh) * KV_WORDS; \
+                    pk[r] = LOAD_RAW(cache_k, kv_base); \
+                    pv[r] = LOAD_RAW(cache_v, kv_base); \
+                } \
+            } \
+        } \
+    }
+    FETCH_TILE(k_min_tile)
+
+    for (uint kb = k_min_tile; kb < k_end_tile; kb += BK) {
+        uvec2 dv[ROWS_PER_HW];
+        [[unroll]] for (uint r = 0u; r < ROWS_PER_HW; r++) {
+            uint row = hw + r * BQ;
+            dv[r] = DECODE_U2(pv[r]);
+            sh_kv[row * K_STRIDE2 + lane] = DECODE_U2(pk[r]);
+        }
+        if (kb + BK < k_end_tile) FETCH_TILE(kb + BK)
+        uint d_base = (q_pos0 >= kb + 31u) ? (q_pos0 - kb - 31u) : 0u;
+        bool far_tile = d_base >= pc.rel_extent;
+        if (!far_tile) {
+            for (uint idx = tid; idx < RB_ROWS * 16u; idx += WG_SIZE) {
+                uint rr = idx >> 4u;
+                uint cc = idx & 15u;
+                uint d = d_base + rr;
+                sh_rbp[rr * RB_STRIDE + cc] = floatBitsToUint((d < pc.rel_extent) ? rel_bias[d * 16u + cc] : 0.0);
+            }
+        }
+        barrier();
+
+        {
+            uint key = kb + lane;
+            bool valid = active_t && key >= my_k_start && key <= q_pos && key < k_end_tile;
+            float s0 = NEG, s1 = NEG, s2 = NEG;
+            if (valid) {
+                uint kr = lane * K_STRIDE2;
+                float a0 = 0.0, a1 = 0.0, a2 = 0.0;
+                [[unroll]] for (uint c = 0u; c < 16u; c++) {
+                    uvec2 ka = sh_kv[kr + 2u * c];
+                    uvec2 kb2 = sh_kv[kr + 2u * c + 1u];
+                    a0 += dot8(sh_q[hw][0][c], ka.x, ka.y, kb2.x, kb2.y);
+                    a1 += dot8(sh_q[hw][1][c], ka.x, ka.y, kb2.x, kb2.y);
+                    a2 += dot8(sh_q[hw][2][c], ka.x, ka.y, kb2.x, kb2.y);
+                }
+                if (!far_tile) {
+                    uint rbr = (q_pos - key - d_base) * RB_STRIDE;
+                    [[unroll]] for (uint c = 0u; c < 16u; c++) {
+                        float rb = uintBitsToFloat(sh_rbp[rbr + c]);
+                        a0 = fma(sh_r[hw][0][c], rb, a0);
+                        a1 = fma(sh_r[hw][1][c], rb, a1);
+                        a2 = fma(sh_r[hw][2][c], rb, a2);
+                    }
+                }
+                s0 = a0; s1 = a1; s2 = a2;
+            }
+
+            float mn0 = max(m0, subgroupClusteredMax(s0, 32u));
+            float mn1 = max(m1, subgroupClusteredMax(s1, 32u));
+            float mn2 = max(m2, subgroupClusteredMax(s2, 32u));
+            float p0 = valid ? exp2(s0 - mn0) : 0.0;
+            float p1 = valid ? exp2(s1 - mn1) : 0.0;
+            float p2 = valid ? exp2(s2 - mn2) : 0.0;
+            float al0 = exp2(m0 - mn0), al1 = exp2(m1 - mn1), al2 = exp2(m2 - mn2);
+            l0 = fma(l0, al0, subgroupClusteredAdd(p0, 32u));
+            l1 = fma(l1, al1, subgroupClusteredAdd(p1, 32u));
+            l2 = fma(l2, al2, subgroupClusteredAdd(p2, 32u));
+            m0 = mn0; m1 = mn1; m2 = mn2;
+            o0 *= al0; o1 *= al1; o2 *= al2;
+
+            barrier();
+            [[unroll]] for (uint r = 0u; r < ROWS_PER_HW; r++) {
+                uint row = hw + r * BQ;
+                sh_kv[row * 32u + lane] = dv[r];
+            }
+            sh_rbp[(hw * BK + lane) * 2u + 0u] = packFloat2x16(f16vec2(float16_t(p0), float16_t(p1)));
+            sh_rbp[(hw * BK + lane) * 2u + 1u] = packFloat2x16(f16vec2(float16_t(p2), float16_t(0.0)));
+            barrier();
+
+            [[unroll]] for (uint jb = 0u; jb < BK; jb += 8u) {
+                f16vec4 pa0 = f16vec4(0.0), pa1 = f16vec4(0.0), pa2 = f16vec4(0.0);
+                [[unroll]] for (uint jj = 0u; jj < 8u; jj++) {
+                    uint j = jb + jj;
+                    f16vec2 p01 = unpackFloat2x16(sh_rbp[(hw * BK + j) * 2u + 0u]);
+                    f16vec2 p23 = unpackFloat2x16(sh_rbp[(hw * BK + j) * 2u + 1u]);
+                    uvec2 vu = sh_kv[j * 32u + lane];
+                    f16vec4 vv = f16vec4(unpackFloat2x16(vu.x), unpackFloat2x16(vu.y));
+                    pa0 = fma(vv, f16vec4(p01.x), pa0);
+                    pa1 = fma(vv, f16vec4(p01.y), pa1);
+                    pa2 = fma(vv, f16vec4(p23.x), pa2);
+                }
+                o0 += vec4(pa0);
+                o1 += vec4(pa1);
+                o2 += vec4(pa2);
+            }
+        }
+        barrier();
+    }
+
+    if (active_t) {
+        uint ob0 = (t * pc.n_head + h0 + 0u) * 32u + lane;
+        uint ob1 = (t * pc.n_head + h0 + 1u) * 32u + lane;
+        uint ob2 = (t * pc.n_head + h0 + 2u) * 32u + lane;
+        out_buf[ob0] = (o0 * (1.0 / l0)) * (1.0 / (1.0 + exp(-gate_buf[ob0])));
+        out_buf[ob1] = (o1 * (1.0 / l1)) * (1.0 / (1.0 + exp(-gate_buf[ob1])));
+        out_buf[ob2] = (o2 * (1.0 / l2)) * (1.0 / (1.0 + exp(-gate_buf[ob2])));
+    }
+}

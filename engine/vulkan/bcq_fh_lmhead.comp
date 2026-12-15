@@ -1,0 +1,111 @@
+#version 460
+/* BCQ FlashHead sparse q8r lm_head + per-WG top-2 reduction (M=1 MTP draft).
+ * Dispatched with gx = ceil(cluster_size / 8), gy = P (top-P clusters).
+ * Each WG (256 threads = 8 subgroups of 32 lanes) evaluates 8 contiguous rows inside
+ * cluster c = top_c[gy], maps row -> perm[row], reduces the 8 rows to local top-2,
+ * and writes (top1_val, top1_id, top2_val, top2_id) to partial[wg_idx].
+ * Must run with requiredSubgroupSize = 32. */
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_control_flow_attributes : require
+
+layout(local_size_x = 256) in;
+
+layout(std430, binding = 0) readonly buffer W4   { uvec4 w4[]; };
+layout(std430, binding = 0) readonly buffer W1   { uint  w1[]; };
+layout(std430, binding = 1) readonly restrict buffer X4 { vec4 x4[]; };
+layout(std430, binding = 2) readonly buffer TopC { uint top_c[]; };
+layout(std430, binding = 3) readonly buffer Perm { uint perm[]; };
+layout(std430, binding = 4) writeonly buffer Part { uvec4 part[]; };
+
+layout(push_constant) uniform PC {
+    uint base_w;
+    uint N, K, sc_off_w;
+    uint cluster_size;
+    uint P;
+    uint gx_tiles;
+    uint _pad;
+} pc;
+
+shared float sh_val[8];
+shared uint  sh_id[8];
+
+float read_scale_f16(uint row, uint g, uint ng) {
+    const uint si = row * ng + g;
+    const f16vec2 sp = unpackFloat2x16(w1[pc.base_w + pc.sc_off_w + (si >> 1u)]);
+    return float((si & 1u) == 0u ? sp.x : sp.y);
+}
+
+void main() {
+    const uint sg = gl_LocalInvocationID.x >> 5u;  /* 0..7 */
+    const uint j  = gl_LocalInvocationID.x & 31u;  /* 0..31 */
+    const uint p_idx = gl_WorkGroupID.y;
+    const uint c = top_c[p_idx];
+    const uint loc_r = gl_WorkGroupID.x * 8u + sg;
+    const uint row = c * pc.cluster_size + loc_r;
+    const bool valid = (loc_r < pc.cluster_size) && (row < pc.N);
+
+    float acc = 0.0;
+    if (valid) {
+        const uint ng = pc.K >> 7u; /* K / 128 */
+        const uint nl = pc.K >> 4u; /* K / 16 (uvec4s per row) */
+        const uint row_w4 = (pc.base_w >> 2u) + row * nl;
+        uint li = j;
+        for (; li + 32u < nl; li += 64u) {
+            const uint li1 = li + 32u;
+            const uvec4 wA = w4[row_w4 + li];
+            const float scA = read_scale_f16(row, li >> 3u, ng);
+            const uvec4 wB = w4[row_w4 + li1];
+            const float scB = read_scale_f16(row, li1 >> 3u, ng);
+            const uint xbA = li << 2u;
+            acc += scA * (dot(vec4(unpack8(int(wA.x))), x4[xbA])
+                        + dot(vec4(unpack8(int(wA.y))), x4[xbA + 1u])
+                        + dot(vec4(unpack8(int(wA.z))), x4[xbA + 2u])
+                        + dot(vec4(unpack8(int(wA.w))), x4[xbA + 3u]));
+            const uint xbB = li1 << 2u;
+            acc += scB * (dot(vec4(unpack8(int(wB.x))), x4[xbB])
+                        + dot(vec4(unpack8(int(wB.y))), x4[xbB + 1u])
+                        + dot(vec4(unpack8(int(wB.z))), x4[xbB + 2u])
+                        + dot(vec4(unpack8(int(wB.w))), x4[xbB + 3u]));
+        }
+        if (li < nl) {
+            const uvec4 w = w4[row_w4 + li];
+            const float sc = read_scale_f16(row, li >> 3u, ng);
+            const uint xb = li << 2u;
+            acc += sc * (dot(vec4(unpack8(int(w.x))), x4[xb])
+                       + dot(vec4(unpack8(int(w.y))), x4[xb + 1u])
+                       + dot(vec4(unpack8(int(w.z))), x4[xb + 2u])
+                       + dot(vec4(unpack8(int(w.w))), x4[xb + 3u]));
+        }
+        acc += subgroupShuffleXor(acc, 16u);
+        acc += subgroupShuffleXor(acc, 8u);
+        acc += subgroupShuffleXor(acc, 4u);
+        acc += subgroupShuffleXor(acc, 2u);
+        acc += subgroupShuffleXor(acc, 1u);
+    }
+
+    if (j == 0u) {
+        sh_val[sg] = valid ? acc : -3.402823466e+38;
+        sh_id[sg]  = valid ? perm[row] : 0xFFFFFFFFu;
+    }
+    barrier();
+
+    if (gl_LocalInvocationID.x == 0u) {
+        float v1 = -3.402823466e+38, v2 = -3.402823466e+38;
+        uint  i1 = 0xFFFFFFFFu,      i2 = 0xFFFFFFFFu;
+        [[unroll]] for (uint s = 0u; s < 8u; s++) {
+            const float v = sh_val[s];
+            const uint  id = sh_id[s];
+            if (v > v1) {
+                v2 = v1; i2 = i1;
+                v1 = v;  i1 = id;
+            } else if (v > v2) {
+                v2 = v;  i2 = id;
+            }
+        }
+        const uint wg_idx = p_idx * pc.gx_tiles + gl_WorkGroupID.x;
+        part[wg_idx] = uvec4(floatBitsToUint(v1), i1, floatBitsToUint(v2), i2);
+    }
+}

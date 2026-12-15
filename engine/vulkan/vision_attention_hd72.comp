@@ -1,0 +1,139 @@
+#version 460
+
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
+/* 16-query LDS-tiled Wave64 Flash-Attention for head_dim == 72 (Qwen3-VL ViT).
+ * Reads the fused row-major QKV layout [rows, 3 * n_heads * 72] that the fused
+ * attn_qkv GEMM + op-6 rope produce; lanes 0..7 also carry the second 8 dims
+ * of each 72-wide head, so one subgroupAdd covers the whole dot product.
+ * Writes row-major output [rows, n_heads * 72] for the attn_out GEMM.
+ * Dispatch: ((rows + 15) / 16, n_heads, 1). */
+
+layout(local_size_x = 64, local_size_y = 4, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer QKV { float qkv[]; };
+layout(set = 0, binding = 1) writeonly buffer Output { float outv[]; };
+
+layout(push_constant) uniform Push {
+    uint rows;
+    uint n_heads;
+    float scale;
+} pc;
+
+shared float sK[32][72];
+shared float sV[32][72];
+
+void main() {
+    uint lane = gl_LocalInvocationID.x;
+    uint wy = gl_LocalInvocationID.y;
+    uint r0 = gl_WorkGroupID.x * 16u + wy * 4u;
+    uint head = gl_WorkGroupID.y;
+    uint embd = pc.n_heads * 72u;
+    uint stride = embd * 3u;
+    uint hoff = head * 72u;
+    bool ext = lane < 8u;
+
+    float qa0 = (r0 + 0u < pc.rows) ? qkv[(r0 + 0u) * stride + hoff + lane] : 0.0;
+    float qa1 = (r0 + 1u < pc.rows) ? qkv[(r0 + 1u) * stride + hoff + lane] : 0.0;
+    float qa2 = (r0 + 2u < pc.rows) ? qkv[(r0 + 2u) * stride + hoff + lane] : 0.0;
+    float qa3 = (r0 + 3u < pc.rows) ? qkv[(r0 + 3u) * stride + hoff + lane] : 0.0;
+    float qb0 = (ext && r0 + 0u < pc.rows) ? qkv[(r0 + 0u) * stride + hoff + 64u + lane] : 0.0;
+    float qb1 = (ext && r0 + 1u < pc.rows) ? qkv[(r0 + 1u) * stride + hoff + 64u + lane] : 0.0;
+    float qb2 = (ext && r0 + 2u < pc.rows) ? qkv[(r0 + 2u) * stride + hoff + 64u + lane] : 0.0;
+    float qb3 = (ext && r0 + 3u < pc.rows) ? qkv[(r0 + 3u) * stride + hoff + 64u + lane] : 0.0;
+
+    float oa0 = 0.0, oa1 = 0.0, oa2 = 0.0, oa3 = 0.0;
+    float ob0 = 0.0, ob1 = 0.0, ob2 = 0.0, ob3 = 0.0;
+    float high0 = -3.402823466e38, high1 = -3.402823466e38;
+    float high2 = -3.402823466e38, high3 = -3.402823466e38;
+    float den0 = 0.0, den1 = 0.0, den2 = 0.0, den3 = 0.0;
+
+    for (uint base = 0u; base < pc.rows; base += 32u) {
+        uint tile = min(32u, pc.rows - base);
+        for (uint t = wy; t < 32u; t += 4u) {
+            uint kr = base + t;
+            uint rowb = kr * stride + hoff;
+            if (kr < pc.rows) {
+                sK[t][lane] = qkv[rowb + embd + lane];
+                sV[t][lane] = qkv[rowb + 2u * embd + lane];
+                if (ext) {
+                    sK[t][64u + lane] = qkv[rowb + embd + 64u + lane];
+                    sV[t][64u + lane] = qkv[rowb + 2u * embd + 64u + lane];
+                }
+            } else {
+                sK[t][lane] = 0.0;
+                sV[t][lane] = 0.0;
+                if (ext) {
+                    sK[t][64u + lane] = 0.0;
+                    sV[t][64u + lane] = 0.0;
+                }
+            }
+        }
+        barrier();
+
+        if (r0 < pc.rows) {
+            for (uint t = 0u; t < tile; t++) {
+                float k_a = sK[t][lane];
+                float v_a = sV[t][lane];
+                float k_b = ext ? sK[t][64u + lane] : 0.0;
+                float v_b = ext ? sV[t][64u + lane] : 0.0;
+                bool first = (base == 0u && t == 0u);
+
+                float s0 = subgroupAdd(qa0 * k_a + qb0 * k_b) * pc.scale;
+                float n0 = max(high0, s0);
+                float o0 = first ? 0.0 : exp(high0 - n0);
+                float w0 = exp(s0 - n0);
+                den0 = den0 * o0 + w0;
+                oa0 = oa0 * o0 + w0 * v_a;
+                ob0 = ob0 * o0 + w0 * v_b;
+                high0 = n0;
+
+                float s1 = subgroupAdd(qa1 * k_a + qb1 * k_b) * pc.scale;
+                float n1 = max(high1, s1);
+                float o1 = first ? 0.0 : exp(high1 - n1);
+                float w1 = exp(s1 - n1);
+                den1 = den1 * o1 + w1;
+                oa1 = oa1 * o1 + w1 * v_a;
+                ob1 = ob1 * o1 + w1 * v_b;
+                high1 = n1;
+
+                float s2 = subgroupAdd(qa2 * k_a + qb2 * k_b) * pc.scale;
+                float n2 = max(high2, s2);
+                float o2 = first ? 0.0 : exp(high2 - n2);
+                float w2 = exp(s2 - n2);
+                den2 = den2 * o2 + w2;
+                oa2 = oa2 * o2 + w2 * v_a;
+                ob2 = ob2 * o2 + w2 * v_b;
+                high2 = n2;
+
+                float s3 = subgroupAdd(qa3 * k_a + qb3 * k_b) * pc.scale;
+                float n3 = max(high3, s3);
+                float o3 = first ? 0.0 : exp(high3 - n3);
+                float w3 = exp(s3 - n3);
+                den3 = den3 * o3 + w3;
+                oa3 = oa3 * o3 + w3 * v_a;
+                ob3 = ob3 * o3 + w3 * v_b;
+                high3 = n3;
+            }
+        }
+        barrier();
+    }
+
+    if (r0 + 0u < pc.rows) {
+        outv[(r0 + 0u) * embd + hoff + lane] = oa0 / den0;
+        if (ext) outv[(r0 + 0u) * embd + hoff + 64u + lane] = ob0 / den0;
+    }
+    if (r0 + 1u < pc.rows) {
+        outv[(r0 + 1u) * embd + hoff + lane] = oa1 / den1;
+        if (ext) outv[(r0 + 1u) * embd + hoff + 64u + lane] = ob1 / den1;
+    }
+    if (r0 + 2u < pc.rows) {
+        outv[(r0 + 2u) * embd + hoff + lane] = oa2 / den2;
+        if (ext) outv[(r0 + 2u) * embd + hoff + 64u + lane] = ob2 / den2;
+    }
+    if (r0 + 3u < pc.rows) {
+        outv[(r0 + 3u) * embd + hoff + lane] = oa3 / den3;
+        if (ext) outv[(r0 + 3u) * embd + hoff + 64u + lane] = ob3 / den3;
+    }
+}

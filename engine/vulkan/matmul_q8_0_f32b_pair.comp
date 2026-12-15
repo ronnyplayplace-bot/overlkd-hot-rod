@@ -1,0 +1,178 @@
+#version 460
+
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_EXT_control_flow_attributes : require
+
+#ifndef P36_NTOK
+#define P36_NTOK 1
+#endif
+
+/* Decode pair projection. Both matrices consume the same F32 row while
+ * retaining the standalone Q8_0 dot order for each output. */
+
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer WeightsA { uint16_t wa[]; };
+layout(set = 0, binding = 1) readonly buffer WeightsB { uint16_t wb[]; };
+#ifdef P36_ABLATE_MATH
+#define WA_LOAD(i) (((i) ^ tid) & 0xffffu)
+#define WB_LOAD(i) (((i) ^ tid) & 0xffffu)
+#else
+#define WA_LOAD(i) uint(wa[i])
+#define WB_LOAD(i) uint(wb[i])
+#endif
+layout(set = 0, binding = 2) readonly buffer X { vec4 xv[]; };
+layout(set = 0, binding = 3) writeonly buffer OutputA { float ya[]; };
+layout(set = 0, binding = 4) writeonly buffer OutputB { float yb[]; };
+
+layout(push_constant) uniform Push {
+    uint out_a;
+    uint out_b;
+    uint blocks;
+    float scale_a;
+    float scale_b;
+#if P36_NTOK > 1
+    uint x_stride4;
+    uint ya_stride;
+    uint yb_stride;
+#endif
+} pc;
+
+const uint Q8_0_U16 = 17u;
+#if P36_NTOK == 1
+shared float sh_a[4];
+shared float sh_b[4];
+#else
+shared float sh_a[P36_NTOK][4];
+shared float sh_b[P36_NTOK][4];
+#endif
+
+void main(void) {
+#ifdef P36_ABLATE_EMPTY
+    return;
+#endif
+    uint tid = gl_LocalInvocationID.x;
+    uint row = gl_WorkGroupID.x;
+    if (row >= pc.out_a) return;
+    bool live_b = row < pc.out_b;
+    uint row_base = row * pc.blocks * Q8_0_U16;
+    uint bstep = gl_WorkGroupSize.x >> 2u;
+    uint boff = tid >> 2u;
+    uint eoff = (tid & 3u) * 8u;
+#if P36_NTOK == 1
+    float aa = 0.0;
+    float ab = 0.0;
+#else
+    float aa[P36_NTOK];
+    float ab[P36_NTOK];
+    [[unroll]] for (uint t = 0u; t < P36_NTOK; t++) { aa[t] = 0.0; ab[t] = 0.0; }
+#endif
+
+    for (uint b = boff; b < pc.blocks; b += bstep) {
+        uint base = row_base + b * Q8_0_U16;
+        uint q = base + 1u + (eoff >> 1u);
+        uint a0 = WA_LOAD(q) | (WA_LOAD(q + 1u) << 16u);
+        uint a1 = WA_LOAD(q + 2u) | (WA_LOAD(q + 3u) << 16u);
+#ifdef P36_ABLATE_LOADS
+        aa += float(a0 ^ a1 ^ WA_LOAD(base));
+        if (live_b) {
+            uint b0 = WB_LOAD(q) | (WB_LOAD(q + 1u) << 16u);
+            uint b1 = WB_LOAD(q + 2u) | (WB_LOAD(q + 3u) << 16u);
+            ab += float(b0 ^ b1 ^ WB_LOAD(base));
+        }
+#else
+        uint xi = (b * 32u + eoff) >> 2u;
+        float da = unpackHalf2x16(WA_LOAD(base)).x;
+        vec4 wa0 = vec4(unpack8(int(a0)));
+        vec4 wa1 = vec4(unpack8(int(a1)));
+#if P36_NTOK == 1
+        vec4 x0 = xv[xi];
+        vec4 x1 = xv[xi + 1u];
+        aa += da * (dot(wa0, x0) + dot(wa1, x1));
+        if (live_b) {
+            uint b0 = WB_LOAD(q) | (WB_LOAD(q + 1u) << 16u);
+            uint b1 = WB_LOAD(q + 2u) | (WB_LOAD(q + 3u) << 16u);
+            float db = unpackHalf2x16(WB_LOAD(base)).x;
+            ab += db * (dot(vec4(unpack8(int(b0))), x0) +
+                        dot(vec4(unpack8(int(b1))), x1));
+        }
+#else
+        vec4 x0[P36_NTOK], x1[P36_NTOK];
+        [[unroll]] for (uint t = 0u; t < P36_NTOK; t++) {
+            uint xti = t * pc.x_stride4 + xi;
+            x0[t] = xv[xti];
+            x1[t] = xv[xti + 1u];
+            aa[t] += da * (dot(wa0, x0[t]) + dot(wa1, x1[t]));
+        }
+        if (live_b) {
+            uint b0 = WB_LOAD(q) | (WB_LOAD(q + 1u) << 16u);
+            uint b1 = WB_LOAD(q + 2u) | (WB_LOAD(q + 3u) << 16u);
+            float db = unpackHalf2x16(WB_LOAD(base)).x;
+            vec4 wb0 = vec4(unpack8(int(b0)));
+            vec4 wb1 = vec4(unpack8(int(b1)));
+            [[unroll]] for (uint t = 0u; t < P36_NTOK; t++) {
+                ab[t] += db * (dot(wb0, x0[t]) + dot(wb1, x1[t]));
+            }
+        }
+#endif
+#endif
+    }
+
+#if P36_NTOK == 1
+    aa = subgroupAdd(aa);
+    ab = subgroupAdd(ab);
+    if (gl_NumSubgroups > 1u) {
+        if (subgroupElect()) {
+            sh_a[gl_SubgroupID] = aa;
+            sh_b[gl_SubgroupID] = ab;
+        }
+        barrier();
+        if (tid == 0u) {
+            aa = sh_a[0];
+            ab = sh_b[0];
+            for (uint i = 1u; i < gl_NumSubgroups; i++) {
+                aa += sh_a[i];
+                ab += sh_b[i];
+            }
+        }
+    }
+    if (tid == 0u) {
+        ya[row] = aa * pc.scale_a;
+        if (live_b) yb[row] = ab * pc.scale_b;
+    }
+#else
+    [[unroll]] for (uint t = 0u; t < P36_NTOK; t++) {
+        float sa = subgroupAdd(aa[t]);
+        float sb = subgroupAdd(ab[t]);
+        if (gl_NumSubgroups > 1u && subgroupElect()) {
+            sh_a[t][gl_SubgroupID] = sa;
+            sh_b[t][gl_SubgroupID] = sb;
+        }
+        aa[t] = sa;
+        ab[t] = sb;
+    }
+    if (gl_NumSubgroups > 1u) {
+        barrier();
+        if (tid == 0u) {
+            [[unroll]] for (uint t = 0u; t < P36_NTOK; t++) {
+                float sa = sh_a[t][0];
+                float sb = sh_b[t][0];
+                for (uint i = 1u; i < gl_NumSubgroups; i++) {
+                    sa += sh_a[t][i];
+                    sb += sh_b[t][i];
+                }
+                ya[t * pc.ya_stride + row] = sa * pc.scale_a;
+                if (live_b) yb[t * pc.yb_stride + row] = sb * pc.scale_b;
+            }
+        }
+    } else if (tid == 0u) {
+        [[unroll]] for (uint t = 0u; t < P36_NTOK; t++) {
+            ya[t * pc.ya_stride + row] = aa[t] * pc.scale_a;
+            if (live_b) yb[t * pc.yb_stride + row] = ab[t] * pc.scale_b;
+        }
+    }
+#endif
+}

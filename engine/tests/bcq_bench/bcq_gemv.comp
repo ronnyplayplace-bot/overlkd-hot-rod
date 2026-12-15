@@ -1,0 +1,233 @@
+#version 450
+/* BCQ P0 microbench GEMV: y[m][r] = sum_k W[m][r][k] * x[m][k] for n_mat matrices.
+ * Compiled once per variant with glslc -D:
+ *   CODEC 0 RAW   read-only roof (xor of the words, no math)
+ *   CODEC 1 Q4S   symmetric 4-bit, magic-bias unpack (4.125 bpw with f16 scales)
+ *   CODEC 2 PV2   2D pair-VQ, 16-entry f16vec2 codebook in one VGPR, shuffle LUT (2.125)
+ *   CODEC 3 PV25  2D pair-VQ, 32-entry codebook, 4-bit plane + 1-bit plane (2.625)
+ *   CODEC 4 U2    uniform symmetric 2-bit, levels q-1.5 (2.125)
+ *   CODEC 6 NF4B  4-bit NF4 levels, 16-entry f16 table in one VGPR, one shuffle per weight (4.125)
+ *   CODEC 5 N2    4 learned levels as a cubic in t'=(q-1.5)/2, coefficients (c3,c2),(c1,c0)
+ *                 in cb[0..1]; no lookup, 3 packed FMAs per pair (2.125)
+ *   2-bit unpack: the code goes to f16 mantissa bits 1..2 under exponent 256 (ulp 0.25),
+ *   so h - 256.75 = (q-1.5)/2 exactly; 1024-based magic cannot hold the .5 offset.
+ *
+ * A "load" is one 128-bit weight word group per lane: 32 weights (Q4S/RAW) or 64 (2-bit).
+ * Inside a load, word q holds x groups (8 halves each): Q4S word q = group q; 2-bit word q
+ * = groups 2q, 2q+1. Nibble order: Q4S pairs (w0,w1)@bits 0,16 (w2,w3)@4,20 ...;
+ * 2-bit pairs (w0,w1)@0,16 (w2,w3)@2,18 ... (w14,w15)@14,30. Scale group = 128 weights =
+ * the loads li that share li*WPL/128.
+ *
+ * Layouts (-DLAYOUT):
+ *   0 NAT    LPR lanes per row, ROWS rows per lane group; lane j load t covers k in
+ *            [(t*LPR+j)*WPL, +WPL). x slice cached in registers (adjacent lanes 128 B apart).
+ *   1 XCOAL  same, but load t group e of lane j is x group (t*XPL+e)*LPR+j: every x load
+ *            is coalesced across lanes. Codes are packed in that k order offline.
+ *   2 RPL    one row per lane; rows tiled 32 per tile so lane = row%32 and weight load li
+ *            of the tile is at uvec4 tile*nl*32 + li*32 + lane (coalesced); every lane needs
+ *            the same x, read with uniform loads. No cross-lane reduction. U loads in flight.
+ * Matrix layout (32-bit words from the matrix base): codes, hi plane (PV25), scales.
+ * NAT/XCOAL scales: row*(K/128)+g. RPL scales: (tile*(K/128)+g)*32+lane.
+ */
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_control_flow_attributes : require
+
+#ifndef WG
+#define WG 256u
+#endif
+#ifndef LAYOUT
+#define LAYOUT 0
+#endif
+#ifndef ROWS
+#define ROWS 1u
+#endif
+#ifndef U
+#define U 4u
+#endif
+#if LAYOUT == 2
+#undef LPR
+#define LPR 1u
+#endif
+
+layout(local_size_x = WG) in;
+
+layout(std430, binding = 0) readonly buffer W4 { uvec4 w4[]; };
+layout(std430, binding = 0) readonly buffer W1 { uint  w1[]; };
+layout(std430, binding = 1) readonly restrict buffer X4 { uvec4 x4[]; };
+layout(std430, binding = 2) writeonly buffer Y { float y[]; };
+layout(std430, binding = 3) readonly buffer CB { uint cb[]; };
+
+layout(push_constant) uniform PC {
+    uint base;       /* first matrix, in words (multiple of 4) */
+    uint N, K, n_mat;
+    uint mat_words;  /* stride between matrices */
+    uint x_stride;   /* x stride between matrices, in halves (0 = shared x) */
+    uint hi_off, sc_off; /* offsets from matrix base, in words */
+} pc;
+
+#if CODEC == 1 || CODEC == 0 || CODEC == 6
+#define FOUR 1
+#define WPL 32u
+#define XPL 4u
+#else
+#define WPL 64u
+#define XPL 8u
+#endif
+
+/* -DNOX: constant activations, a probe for x-load cost only (results are wrong by design) */
+#ifdef NOX
+#define XLOAD(i) uvec4(0x3c003c00u ^ (i))
+#else
+#define XLOAD(i) x4[i]
+#endif
+
+#if CODEC == 5
+f16vec2 c3, c2, c1, c0;
+#endif
+#if CODEC == 2 || CODEC == 3 || CODEC == 6
+uint cbreg;
+#endif
+
+/* Dot product of one weight load with its XPL x groups (unscaled). */
+float dot_load(uvec4 w, uvec4 xv[XPL], uint hv) {
+    f16vec2 a[4] = f16vec2[4](f16vec2(0.0hf), f16vec2(0.0hf), f16vec2(0.0hf), f16vec2(0.0hf));
+#if CODEC == 1
+    [[unroll]] for (uint q = 0; q < 4u; q++)
+        [[unroll]] for (uint s = 0; s < 4u; s++) {
+            const f16vec2 v = unpackFloat2x16(((w[q] >> (4u * s)) & 0x000f000fu) | 0x64006400u) - f16vec2(1032.0hf);
+            a[s] = fma(v, unpackFloat2x16(xv[q][s]), a[s]);
+        }
+#elif CODEC == 6
+    [[unroll]] for (uint q = 0; q < 4u; q++)
+        [[unroll]] for (uint s = 0; s < 4u; s++) {
+            const f16vec2 v = f16vec2(unpackFloat2x16(subgroupShuffle(cbreg, (w[q] >> (4u * s)) & 15u)).x,
+                                      unpackFloat2x16(subgroupShuffle(cbreg, (w[q] >> (16u + 4u * s)) & 15u)).x);
+            a[s] = fma(v, unpackFloat2x16(xv[q][s]), a[s]);
+        }
+#elif CODEC >= 2
+    [[unroll]] for (uint q = 0; q < 4u; q++)
+        [[unroll]] for (uint h = 0; h < 2u; h++)
+            [[unroll]] for (uint s = 0; s < 4u; s++) {
+                const uint p = h * 4u + s;              /* pair 0..7 in word q */
+#if CODEC >= 4
+                const uint b = p == 0u ? ((w[q] << 1u) & 0x00060006u) : ((w[q] >> (2u * p - 1u)) & 0x00060006u);
+                const f16vec2 tq = unpackFloat2x16(b | 0x5C005C00u) - f16vec2(256.75hf);
+#if CODEC == 4
+                const f16vec2 v = tq;                   /* (q-1.5)/2; x2 folded below */
+#else
+                const f16vec2 v = fma(fma(fma(c3, tq, c2), tq, c1), tq, c0);
+#endif
+#else
+                uint idx = (w[q] >> (4u * p)) & 15u;
+#if CODEC == 3
+                idx |= ((hv >> (q * 8u + p)) & 1u) << 4u;
+#endif
+                const f16vec2 v = unpackFloat2x16(subgroupShuffle(cbreg, idx));
+#endif
+                a[s] = fma(v, unpackFloat2x16(xv[q * 2u + h][s]), a[s]);
+            }
+#endif
+    return (CODEC == 4 ? 2.0 : 1.0) * (float(a[0].x) + float(a[0].y) + float(a[1].x) + float(a[1].y)
+                                     + float(a[2].x) + float(a[2].y) + float(a[3].x) + float(a[3].y));
+}
+
+void main() {
+#if CODEC == 5
+    c3 = f16vec2(unpackFloat2x16(cb[0]).x); c2 = f16vec2(unpackFloat2x16(cb[0]).y);
+    c1 = f16vec2(unpackFloat2x16(cb[1]).x); c0 = f16vec2(unpackFloat2x16(cb[1]).y);
+#endif
+#if CODEC == 2 || CODEC == 3 || CODEC == 6
+    cbreg = cb[gl_SubgroupInvocationID & (CODEC == 3 ? 31u : 15u)];
+#endif
+    const uint g = gl_GlobalInvocationID.x;
+
+#if LAYOUT == 2
+    /* ---- RPL: one row per lane, shared x through uniform loads ---- */
+    const uint r_g = g, m = r_g / pc.N, r = r_g % pc.N;
+    const uint mbase = pc.base + m * pc.mat_words;
+    const uint tile = r / 32u, lane = r % 32u, nl = pc.K / WPL;
+    const uint tb4 = mbase / 4u + tile * nl * 32u;
+    const uint xb8 = m * pc.x_stride / 8u;
+    float acc = 0.0;
+    for (uint l0 = 0u; l0 < nl; l0 += U) {
+        uvec4 wv[U]; float dv[U];
+#if CODEC == 3
+        uint hv[U];
+#endif
+        [[unroll]] for (uint u = 0; u < U; u++) {
+            wv[u] = w4[tb4 + (l0 + u) * 32u + lane];
+            dv[u] = unpackHalf2x16(w1[mbase + pc.sc_off + (tile * (pc.K / 128u) + (l0 + u) * WPL / 128u) * 32u + lane]).x;
+#if CODEC == 3
+            hv[u] = w1[mbase + pc.hi_off + (tile * nl + l0 + u) * 32u + lane];
+#endif
+        }
+#if CODEC == 0
+        [[unroll]] for (uint u = 0; u < U; u++) acc += float((wv[u].x ^ wv[u].y ^ wv[u].z ^ wv[u].w) & 1u);
+#else
+        [[unroll]] for (uint u = 0; u < U; u++) {
+            uvec4 xv[XPL];
+            [[unroll]] for (uint e = 0; e < XPL; e++) xv[e] = XLOAD(xb8 + (l0 + u) * XPL + e);
+#if CODEC == 3
+            acc += dv[u] * dot_load(wv[u], xv, hv[u]);
+#else
+            acc += dv[u] * dot_load(wv[u], xv, 0u);
+#endif
+        }
+#endif
+    }
+    y[r_g] = acc;
+#else
+    /* ---- NAT / XCOAL: LPR lanes per row, ROWS rows per lane group ---- */
+    const uint grp = g / LPR, j = g % LPR;
+    const uint row0 = grp * ROWS;
+    const uint m = row0 / pc.N, r0 = row0 % pc.N;
+    const uint mbase = pc.base + m * pc.mat_words;
+    #ifdef FOUR
+    const uint rw = pc.K / 8u;
+#else
+    const uint rw = pc.K / 16u;
+#endif
+      /* code words per row */
+    const uint xb8 = m * pc.x_stride / 8u;
+
+    uvec4 wv[ROWS][T]; float dv[ROWS][T];
+    [[unroll]] for (uint i = 0; i < ROWS; i++)
+        [[unroll]] for (uint t = 0; t < T; t++) {
+            wv[i][t] = w4[(mbase + (r0 + i) * rw) / 4u + t * LPR + j];
+            dv[i][t] = unpackHalf2x16(w1[mbase + pc.sc_off + (r0 + i) * (pc.K / 128u) + (t * LPR + j) * WPL / 128u]).x;
+        }
+#if CODEC == 3
+    uint hv[ROWS][T];
+    [[unroll]] for (uint i = 0; i < ROWS; i++)
+        [[unroll]] for (uint t = 0; t < T; t++) hv[i][t] = w1[mbase + pc.hi_off + (r0 + i) * (pc.K / 64u) + t * LPR + j];
+#endif
+#if CODEC != 0
+    /* the lane's x slice is the same for all ROWS rows: load once (x re-read per row
+     * held every 2-bit codec near 560 Gw/s) */
+    uvec4 xr[T][XPL];
+    [[unroll]] for (uint t = 0; t < T; t++)
+        [[unroll]] for (uint e = 0; e < XPL; e++)
+#if LAYOUT == 1
+            xr[t][e] = XLOAD(xb8 + (t * XPL + e) * LPR + j);
+#else
+            xr[t][e] = XLOAD(xb8 + (t * LPR + j) * XPL + e);
+#endif
+#endif
+    [[unroll]] for (uint i = 0; i < ROWS; i++) {
+        float acc = 0.0;
+        [[unroll]] for (uint t = 0; t < T; t++) {
+#if CODEC == 0
+            acc += float((wv[i][t].x ^ wv[i][t].y ^ wv[i][t].z ^ wv[i][t].w) & 1u);
+#elif CODEC == 3
+            acc += dv[i][t] * dot_load(wv[i][t], xr[t], hv[i][t]);
+#else
+            acc += dv[i][t] * dot_load(wv[i][t], xr[t], 0u);
+#endif
+        }
+        [[unroll]] for (uint o = LPR / 2u; o > 0u; o >>= 1u) acc += subgroupShuffleXor(acc, o);
+        if (j == 0u) y[row0 + i] = acc;
+    }
+#endif
+}
