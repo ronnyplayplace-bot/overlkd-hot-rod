@@ -1,3 +1,7 @@
+> **HOT ROD note.** This file is PreonStar's upstream README, kept unchanged below. For HOT ROD, read
+> [`HOTROD.md`](HOTROD.md) and [`../INSTALL.md`](../INSTALL.md) first. HOT ROD was tested only with the 8 GB VRAM / 8 GB system
+> split and `ttm.pages_limit=1572864`; the 512 MB UMA split recommended below was **not** tested with HOT ROD models.
+
 <p align="center">
   <img src="logo.svg" alt="PreonStar logo" width="220">
 </p>
