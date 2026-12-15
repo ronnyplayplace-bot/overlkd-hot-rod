@@ -597,6 +597,7 @@ static bool p36_bcq_vocab_load(p36_vocab *vocab, const char *dir, int eos_id_hin
     vocab->n_vocab = n_vocab;
     vocab->token = xcalloc((size_t)n_vocab, sizeof(vocab->token[0]));
     vocab->bcq_str_pool = pool.data;
+    vocab->qwen_split = true;
     table_init(&vocab->token_to_id, (uint64_t)n_vocab);
     int special_cap = 0;
 
@@ -1344,6 +1345,8 @@ static const uint32_t hr_arena[40]={1776074752,0,0,0,0,0,1713324032,0,0,0,0,0,20
             if (p36_jinja_validate(ttxt, err, sizeof(err))) {
                 e->chat_template = ttxt;
             } else {
+                fprintf(stderr, "p36: BCQ: chat_template.jinja is not supported here (%s); using the built-in Qwen format\n",
+                        err[0] ? err : "invalid");
                 free(ttxt);
             }
         } else {

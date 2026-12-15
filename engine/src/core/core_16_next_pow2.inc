@@ -234,9 +234,109 @@ static uint64_t qwen_consume_letters(const char *s, uint64_t len, uint64_t pos) 
     return pos;
 }
 
+#include "core_unicode_classes.inc"
+
+static bool unicode_in(const uint32_t (*r)[2], size_t n, uint32_t cp) {
+    size_t lo = 0, hi = n;
+    while (lo < hi) {
+        size_t mid = (lo + hi) / 2;
+        if (cp > r[mid][1]) lo = mid + 1;
+        else if (cp < r[mid][0]) hi = mid;
+        else return true;
+    }
+    return false;
+}
+#define UNICODE_IN(table, cp) unicode_in(table, sizeof(table) / sizeof(table[0]), cp)
+
+enum { QC_OTHER, QC_LETTER /* and marks */, QC_NUMBER, QC_SPACE, QC_NEWLINE };
+
+/* Class of the character at pos; *next receives the position behind it.  A byte that is not valid UTF-8 is
+ * one character of class OTHER. */
+static int qwen_class_at(const char *s, uint64_t len, uint64_t pos, uint64_t *next) {
+    const uint8_t c = (uint8_t)s[pos];
+    *next = pos + 1;
+    if (c < 0x80) {
+        if (ascii_alpha(c)) return QC_LETTER;
+        if (ascii_digit(c)) return QC_NUMBER;
+        if (ascii_newline(c)) return QC_NEWLINE;
+        return ascii_space(c) ? QC_SPACE : QC_OTHER;
+    }
+    const int n = utf8_len_from_first_byte(c);
+    if (n < 2 || pos + (uint64_t)n > len) return QC_OTHER;
+    uint32_t cp = c & (0xffu >> (n + 1));
+    for (int i = 1; i < n; i++) {
+        const uint8_t t = (uint8_t)s[pos + (uint64_t)i];
+        if ((t & 0xc0) != 0x80) return QC_OTHER;
+        cp = (cp << 6) | (t & 0x3f);
+    }
+    *next = pos + (uint64_t)n;
+    if (cp == 0x85 || cp == 0xa0 || cp == 0x1680 || (cp >= 0x2000 && cp <= 0x200a) || cp == 0x2028 ||
+        cp == 0x2029 || cp == 0x202f || cp == 0x205f || cp == 0x3000) return QC_SPACE;
+    if (UNICODE_IN(k_unicode_lm, cp)) return QC_LETTER;
+    return UNICODE_IN(k_unicode_n, cp) ? QC_NUMBER : QC_OTHER;
+}
+
+/* Qwen pre-tokenizer, exactly as in tokenizer.json:
+ *   (?i:'s|'t|'re|'ve|'m|'ll|'d) | [^\r\n\p{L}\p{N}]?[\p{L}\p{M}]+ | \p{N} | ?[^\s\p{L}\p{M}\p{N}]+[\r\n]*
+ *   | \s*[\r\n]+ | \s+(?!\S) | \s+
+ * The older splitter below also swallowed a slash behind punctuation + newline, took " _x" as " " + "_x" and
+ * treated every non-ASCII character as a letter.  A comment opener after a closing brace then reached the model as
+ * two tokens instead of one, and the model "saw" an invisible character in its own code and started to write it. */
+static uint64_t qwen_next_piece(const char *s, uint64_t len, uint64_t pos) {
+    uint64_t after = 0, next, p;
+    if (qwen_match_suffix(s, len, pos, &after)) return after;
+    const int c = qwen_class_at(s, len, pos, &next);
+
+    p = c == QC_LETTER ? next : 0;
+    if (c == QC_OTHER || c == QC_SPACE) {
+        uint64_t n2;
+        const int c2 = next < len ? qwen_class_at(s, len, next, &n2) : QC_NEWLINE;
+        if (c2 == QC_LETTER) p = n2;
+    }
+    if (p) {
+        while (p < len) {
+            const int k = qwen_class_at(s, len, p, &next);
+            if (k != QC_LETTER) break;
+            p = next;
+        }
+        return p;
+    }
+    if (c == QC_NUMBER) return next;
+
+    p = pos;
+    if (s[pos] == ' ' && next < len) {
+        uint64_t n2;
+        if (qwen_class_at(s, len, next, &n2) == QC_OTHER) p = next;
+    }
+    if (c == QC_OTHER || p != pos) {
+        while (p < len && qwen_class_at(s, len, p, &next) == QC_OTHER) p = next;
+        while (p < len && ascii_newline((uint8_t)s[p])) p++;
+        return p;
+    }
+
+    uint64_t last = pos, newline_end = 0;
+    for (p = pos; p < len;) {
+        const int k = qwen_class_at(s, len, p, &next);
+        if (k != QC_SPACE && k != QC_NEWLINE) break;
+        last = p;
+        p = next;
+        if (k == QC_NEWLINE) newline_end = p;
+    }
+    if (newline_end) return newline_end;
+    return p < len && last > pos ? last : p;
+}
+
 static void bpe_tokenize_text(const p36_vocab *vocab, const char *text, token_vec *out) {
     uint64_t len = strlen(text);
     uint64_t pos = 0;
+    if (vocab->qwen_split) {
+        while (pos < len) {
+            const uint64_t end = qwen_next_piece(text, len, pos);
+            bpe_emit_piece(vocab, (p36_str){ text + pos, end - pos }, out);
+            pos = end;
+        }
+        return;
+    }
     while (pos < len) {
         uint64_t start = pos;
         uint8_t c = (uint8_t)text[pos];
@@ -383,6 +483,7 @@ static void vocab_load(p36_vocab *vocab, const p36_model *model) {
         vocab->video_pad_id = vocab_lookup_opt(vocab, "<|video_pad|>");
     } else {
         vocab->im_start_id = vocab_lookup(vocab, "<|im_start|>");
+        vocab->qwen_split = true;
         vocab->im_end_id = vocab_lookup(vocab, "<|im_end|>");
         vocab->think_start_id = vocab_lookup(vocab, "<think>");
         vocab->think_end_id = vocab_lookup(vocab, "</think>");

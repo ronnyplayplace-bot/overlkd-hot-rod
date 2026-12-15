@@ -1030,6 +1030,8 @@ static void generate_job(server *s, server_slot *slot, job *j) {
      * socket does not abort canonicalization. */
     shutdown(j->fd, SHUT_WR);
     p36_session_set_cancel(slot->session, NULL, NULL);
+    if (j->req.kind == REQ_CHAT && !parsed_calls.len && final_finish && !strcmp(final_finish, "stop"))
+        remember_final_turn(s, slot, &j->req, parsed_content ? parsed_content : "", parsed_reasoning);
     if (j->req.kind == REQ_CHAT && parsed_calls.len) {
         canonicalize_tool_checkpoint(s, slot, j, ctx_span, trace_id,
                                      parsed_content ? parsed_content : "",

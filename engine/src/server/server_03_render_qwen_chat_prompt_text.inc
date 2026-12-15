@@ -592,6 +592,129 @@ static char *render_chat_prompt_text_model(const chat_msgs *msgs,
         p36_qwen38_effort_instruction(think_mode));
 }
 
+/* ---------------------------------------------------------------------------
+ * Exact replay of generated assistant turns.
+ *
+ * The chat template trims reasoning and content, the model does not: it writes "...\n</think>\n\n<tool_call>" where
+ * the template renders "...</think><tool_call>".  The client only sends the parsed parts back, so the next prompt
+ * differed from the live KV cache at the end of the thinking block and the whole conversation was prefilled again.
+ * Remember for each generated turn what the template makes of it and what was really generated, and put the generated
+ * text back when the same turn appears behind the same history.  The key covers everything in front of the turn,
+ * so a changed or compacted history simply falls back to the template text.
+ * ------------------------------------------------------------------------- */
+#define TURN_REPLAY_MAX_BYTES (16u << 20)
+#define TURN_REPLAY_OPEN "<|im_start|>assistant\n"
+#define TURN_REPLAY_CLOSE "<|im_end|>\n"
+
+typedef struct turn_replay {
+    struct turn_replay *next;
+    uint64_t h1, h2;
+    size_t prefix_len, canonical_len, raw_len;
+    char text[];                        /* canonical turn, then the generated one */
+} turn_replay;
+
+static turn_replay *g_turn_replay;      /* newest first */
+static size_t g_turn_replay_bytes;
+static pthread_mutex_t g_turn_replay_mu = PTHREAD_MUTEX_INITIALIZER;
+
+static void turn_hash(uint64_t *h1, uint64_t *h2, const char *p, size_t n) {
+    for (size_t i = 0; i < n; i++) {
+        *h1 = (*h1 ^ (uint8_t)p[i]) * 0x100000001b3ull;
+        *h2 = (*h2 + (uint8_t)p[i] + 1) * 0x9e3779b97f4a7c15ull;
+        *h2 ^= *h2 >> 29;
+    }
+}
+
+/* Takes ownership of a rendered prompt and returns it with every known turn as it was generated. */
+static char *turn_replay_apply(char *prompt) {
+    if (!prompt) return NULL;
+    pthread_mutex_lock(&g_turn_replay_mu);
+    const bool any = g_turn_replay != NULL;
+    pthread_mutex_unlock(&g_turn_replay_mu);
+    if (!any) return prompt;
+    buf out = {0};
+    uint64_t h1 = 0xcbf29ce484222325ull, h2 = 0;
+    size_t hashed = 0;
+    const char *p = prompt, *open;
+    while ((open = strstr(p, TURN_REPLAY_OPEN)) != NULL) {
+        const char *turn = open + strlen(TURN_REPLAY_OPEN);
+        const char *close = strstr(turn, TURN_REPLAY_CLOSE);
+        buf_append(&out, p, (size_t)(turn - p));
+        p = turn;
+        if (!close) break;
+        const size_t n = (size_t)(close - turn) + strlen(TURN_REPLAY_CLOSE);
+        turn_hash(&h1, &h2, out.ptr + hashed, out.len - hashed);
+        hashed = out.len;
+        pthread_mutex_lock(&g_turn_replay_mu);
+        const turn_replay *t = g_turn_replay;
+        while (t && !(t->h1 == h1 && t->h2 == h2 && t->prefix_len == out.len && t->canonical_len == n &&
+                      !memcmp(t->text, turn, n))) t = t->next;
+        if (t) buf_append(&out, t->text + t->canonical_len, t->raw_len);
+        pthread_mutex_unlock(&g_turn_replay_mu);
+        if (!t) buf_append(&out, turn, n);
+        p = turn + n;
+    }
+    buf_puts(&out, p);
+    free(prompt);
+    return buf_take(&out);
+}
+
+/* prompt is the request's prompt text (already with replayed turns), rendered the same conversation plus the
+ * finished turn, live the text in the KV cache.  Returns the new end of the conversation as generated, or NULL. */
+static char *turn_replay_remember(const char *prompt, const char *rendered, const char *live) {
+    const char *open = NULL;
+    for (const char *q = prompt; (q = strstr(q, TURN_REPLAY_OPEN)) != NULL; q++) open = q;
+    if (!open) return NULL;
+    const size_t prefix = (size_t)(open - prompt) + strlen(TURN_REPLAY_OPEN);
+    const size_t prompt_len = strlen(prompt);
+    if (strncmp(rendered, prompt, prefix) || strncmp(live, prompt, prompt_len)) return NULL;
+    const char *canonical = rendered + prefix;
+    const char *close = strstr(canonical, TURN_REPLAY_CLOSE);
+    if (!close || close[strlen(TURN_REPLAY_CLOSE)]) return NULL;
+    size_t live_len = strlen(live);
+    const char *end = strstr(live + prefix, "<|im_end|>");
+    if (end) {                          /* only as the end of the turn */
+        if (end[10] && strcmp(end + 10, "\n")) return NULL;
+        live_len = (size_t)(end - live);
+    }
+    if (strstr(live + prefix, "<|im_start|>")) return NULL;
+    const size_t canonical_len = strlen(canonical), raw_len = live_len - prefix + strlen(TURN_REPLAY_CLOSE);
+
+    turn_replay *t = malloc(sizeof(*t) + canonical_len + raw_len);
+    if (!t) return NULL;
+    t->h1 = 0xcbf29ce484222325ull;
+    t->h2 = 0;
+    turn_hash(&t->h1, &t->h2, prompt, prefix);
+    t->prefix_len = prefix;
+    t->canonical_len = canonical_len;
+    t->raw_len = raw_len;
+    memcpy(t->text, canonical, canonical_len);
+    memcpy(t->text + canonical_len, live + prefix, live_len - prefix);
+    memcpy(t->text + canonical_len + live_len - prefix, TURN_REPLAY_CLOSE, strlen(TURN_REPLAY_CLOSE));
+    buf out = {0};
+    buf_append(&out, prompt, prefix);
+    buf_append(&out, t->text + canonical_len, raw_len);
+
+    pthread_mutex_lock(&g_turn_replay_mu);
+    t->next = g_turn_replay;
+    g_turn_replay = t;
+    g_turn_replay_bytes += canonical_len + raw_len;
+    if (g_turn_replay_bytes > TURN_REPLAY_MAX_BYTES) {
+        size_t kept = 0;
+        turn_replay **link = &g_turn_replay;
+        while (*link && kept + (*link)->canonical_len + (*link)->raw_len <= TURN_REPLAY_MAX_BYTES / 2) {
+            kept += (*link)->canonical_len + (*link)->raw_len;
+            link = &(*link)->next;
+        }
+        turn_replay *old = *link;
+        *link = NULL;
+        g_turn_replay_bytes = kept;
+        while (old) { turn_replay *n = old->next; free(old); old = n; }
+    }
+    pthread_mutex_unlock(&g_turn_replay_mu);
+    return buf_take(&out);
+}
+
 /* NULL (with err set) only when a --chat-template render fails on a request
  * that supplied extra chat_template_kwargs. */
 static char *render_request_chat_prompt_text(request *r,
@@ -600,18 +723,18 @@ static char *render_request_chat_prompt_text(request *r,
                                              char *err, size_t errlen) {
     if (r->chat_template) {
         jinja_conv_free(&r->tmpl_conv);
-        return render_jinja_chat_prompt_text_keep(r->chat_template, msgs, tool_schemas,
+        return turn_replay_apply(render_jinja_chat_prompt_text_keep(r->chat_template, msgs, tool_schemas,
                                                   r->think_mode, r->preserve_thinking,
                                                   r->tmpl_kwargs, r->tmpl_kwarg_count,
-                                                  &r->tmpl_conv, err, errlen);
+                                                  &r->tmpl_conv, err, errlen));
     }
     if (r->inkling2) {
         return render_inkling2_chat_prompt_text(msgs, tool_schemas,
                                                 r->think_mode, r->preserve_thinking);
     }
-    return render_chat_prompt_text_model(msgs, tool_schemas, &r->tool_orders,
-                                         r->think_mode, r->kat_coder, r->qwen38,
-                                         r->preserve_thinking);
+    return turn_replay_apply(render_chat_prompt_text_model(msgs, tool_schemas, &r->tool_orders,
+                                                           r->think_mode, r->kat_coder, r->qwen38,
+                                                           r->preserve_thinking));
 }
 
 #ifdef P36_SERVER_TEST

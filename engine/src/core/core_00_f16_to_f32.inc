@@ -646,6 +646,7 @@ typedef struct p36_vocab {
     str_i32_table token_to_id;
     str_i32_table merge_rank;
     char *bcq_str_pool;
+    bool qwen_split;         /* exact Qwen pre-tokenizer regex */
 } p36_vocab;
 
 typedef enum {

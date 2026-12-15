@@ -755,12 +755,13 @@ done:
 static char *render_template_tool_turn(const request *r, const char *content,
                                        const char *reasoning, const tool_calls *calls) {
     const jinja_conv *c = &r->tmpl_conv;
-    if (!r->chat_template || !c->v || c->len >= c->cap || !calls || calls->len == 0)
+    const int n_calls = calls ? calls->len : 0;
+    if (!r->chat_template || !c->v || c->len >= c->cap)
         return NULL;
-    p36_jinja_tool_call *tcs = calloc((size_t)calls->len, sizeof(*tcs));
+    p36_jinja_tool_call *tcs = calloc((size_t)n_calls + 1, sizeof(*tcs));
     p36_jinja_message *msgs = calloc(c->len + 1, sizeof(*msgs));
     if (!tcs || !msgs) die("out of memory");
-    for (int i = 0; i < calls->len; i++) {
+    for (int i = 0; i < n_calls; i++) {
         tcs[i].name = calls->v[i].name ? calls->v[i].name : "";
         tcs[i].arguments_json = calls->v[i].arguments && calls->v[i].arguments[0]
             ? calls->v[i].arguments : "{}";
@@ -775,8 +776,8 @@ static char *render_template_tool_turn(const request *r, const char *content,
         .role = "assistant",
         .content = turn_content,
         .reasoning_content = text_has_trimmed_content(turn_reasoning) ? turn_reasoning : NULL,
-        .tool_calls = tcs,
-        .tool_call_count = (size_t)calls->len,
+        .tool_calls = n_calls ? tcs : NULL,
+        .tool_call_count = (size_t)n_calls,
     };
     char jerr[256] = {0};
     char *out = jinja_conv_render(r->chat_template, c, msgs, c->len + 1, false,
@@ -787,6 +788,38 @@ static char *render_template_tool_turn(const request *r, const char *content,
     free(turn_content);
     free(turn_reasoning);
     return out;
+}
+
+/* Remember a finished turn (with or without tool calls) as it was generated.  rendered is the conversation
+ * including that turn as the renderer writes it. */
+static char *remember_generated_turn(const request *r, const char *rendered, const char *live_text) {
+    if (!r->prompt_text || !rendered || !live_text || r->inkling2 || r->kat_coder || r->image_count) return NULL;
+    char *known = turn_replay_apply(xstrdup(rendered));
+    char *exact = turn_replay_remember(r->prompt_text, known, live_text);
+    free(known);
+    return exact;
+}
+
+/* The same for an answer without tool calls: the next user message continues behind it. */
+static void remember_final_turn(server *s, server_slot *slot, const request *r,
+                                const char *content, const char *reasoning) {
+    if (!r->prompt_text || r->inkling2 || r->kat_coder || r->image_count) return;
+    char *rendered = render_template_tool_turn(r, content, reasoning, NULL);
+    if (!rendered) {
+        char *suffix = build_tool_checkpoint_suffix(r, content, reasoning, NULL);
+        buf b = {0};
+        buf_puts(&b, r->prompt_text);
+        buf_puts(&b, suffix);
+        free(suffix);
+        rendered = buf_take(&b);
+    }
+    pthread_mutex_lock(&s->inference_mu);
+    size_t live_len = 0;
+    char *live = render_tokens_text(s->engine, p36_session_tokens(slot->session), &live_len);
+    pthread_mutex_unlock(&s->inference_mu);
+    free(remember_generated_turn(r, rendered, live));
+    free(live);
+    free(rendered);
 }
 
 /* After a successful tool-call finish, make the live checkpoint match what the
@@ -835,6 +868,12 @@ static void canonicalize_tool_checkpoint(server *s, server_slot *slot,
     size_t live_text_len = 0;
     char *live_text = render_tokens_text(s->engine, p36_session_tokens(slot->session), &live_text_len);
     pthread_mutex_unlock(&s->inference_mu);
+    char *exact = remember_generated_turn(&j->req, rendered.ptr, live_text);
+    if (exact) {
+        buf_free(&rendered);
+        buf_puts(&rendered, exact);
+        free(exact);
+    }
     if (byte_prefix_match(rendered.ptr ? rendered.ptr : "", rendered.len,
                           live_text, live_text_len))
     {
