@@ -37,6 +37,10 @@ and file rewrites reach 340 t/s with copy acceleration. Profiles, switches,
 measurement conditions and limits: [engine/HOTROD.md](engine/HOTROD.md).
 Changes: [CHANGELOG.md](CHANGELOG.md).
 
+## The case: HOT ROD V5
+
+[**HOT ROD V5**](https://www.printables.com/model/1958450-overlkd-250-hot-rod-v5-amd-bc-250-case-for-tower-c) is our printable enclosure for the AMD BC-250, available as a paid model on Printables. It is a development release: designed and verified in CAD, build photos follow.
+
 ## Quickstart
 
 [Download the benchmark kit](https://github.com/ronnyplayplace-bot/overlkd-hot-rod/raw/main/hot-rod-benchmark-kit.zip) or [browse its files](benchmark-kit/README.md). It contains a reviewed table of measured decode runs and the tool that calculates the comparison below. Python 3.10+ and its standard library are enough. Unzip the kit, open a terminal in its folder, and run:
