@@ -122,7 +122,7 @@ curl -s http://127.0.0.1:8000/v1/chat/completions \
   -d '{
         "model": "HOTROD-CODER-v2-BCQ",
         "messages": [{"role": "user", "content": "Write a C function that reverses a string in place."}],
-        "max_tokens": 300,
+        "max_tokens": 1024,
         "temperature": 0,
         "chat_template_kwargs": {"enable_thinking": false}
       }'
@@ -222,10 +222,14 @@ Clean-install test on 15 Dec 2026, on our BC-250 (CachyOS, kernel
   memory 1.25 GB with these short prompts (see section 7 for long contexts).
 - In both profiles a tool-call request (thinking off, greedy) returned a valid
   call with the right arguments.
-- In both profiles a short coding request ("reverse a string in place",
-  thinking off, greedy) returned the same C function. It compiled but had an
-  off-by-one error and failed our check. Test generated code before you use it,
-  and leave thinking on for work that matters.
+- A short coding request (`void reverse(char *s)`, "only the function, no
+  explanation", thinking off, greedy) returned the same C function in both
+  profiles. It compiled but had an off-by-one error and failed our check. This
+  is the model, not the build: our internal build gives the same wrong answer,
+  and so does HOTROD-CODER v1. On our internal build, v2 solves it with
+  thinking on, and it answers the request from section 5 correctly with
+  thinking off. Test generated code before you use it, and leave thinking on
+  for work that matters.
 
 GPU clock range 1,850–2,000 MHz. The answers were too short for a benchmark.
 
