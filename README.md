@@ -8,7 +8,7 @@
 
 Local AI for game development on AMD BC-250. **HOT ROD** is OVERLKD Studio’s project to make repurposed hardware useful for everyday coding, rapid prototyping, and iteration. It combines a Vulkan inference engine, local clients, and an enclosure designed around the board.
 
-**v1.1.0 · engine source + HOTROD-CODER v2 model · AMD BC-250 · Vulkan · Linux**
+**v1.1.1 · engine source + HOTROD-CODER v2 model · AMD BC-250 · Vulkan · Linux**
 
 [Install](INSTALL.md) · [Engine](#engine-and-model) · [Benchmark kit](#quickstart) · [Benchmarks](#benchmarks) · [Hugging Face evaluation](https://huggingface.co/spaces/overlkd/hot-rod-development-preview) · [Roadmap](#roadmap) · [Credits](THIRD_PARTY.md) · [Discover our games & software](#discover-our-games--software)
 
@@ -23,7 +23,7 @@ Check the requirements in [INSTALL.md](INSTALL.md) before you download its 25.1 
 
 ```sh
 git clone https://github.com/ronnyplayplace-bot/overlkd-hot-rod.git
-cd overlkd-hot-rod/engine && git checkout v1.1.0 && make -j8 p36-server
+cd overlkd-hot-rod/engine && git checkout v1.1.1 && make -j8 p36-server
 hf download overlkd/HOTROD-CODER-v2-BCQ --local-dir ~/models/HOTROD-CODER-v2-BCQ
 P36_BCQ_FIT=1 HR_COPYRUN=1 P36_PF2K=dqxp MALLOC_ARENA_MAX=2 MALLOC_TRIM_THRESHOLD_=131072 \
 ./p36-server --vulkan -m ~/models/HOTROD-CODER-v2-BCQ --host 127.0.0.1 --port 8000 \
@@ -121,7 +121,7 @@ These reports document separate model and workload configurations. See the indiv
 
 | Track | Status |
 | --- | --- |
-| **STABLE** | v1.1.0 (development release) is our in-house daily driver: everyday 128K profile with KV tiering, bank-free 32K/64K, HOTROD-CODER v2. |
+| **STABLE** | v1.1.1 (development release) is our in-house daily driver: everyday 128K profile with KV tiering, bank-free 32K/64K, HOTROD-CODER v2. |
 | **LAB** | Adaptive MTP widths have serial-equivalence evidence on a narrow workload. Long-context allocation, separate API and client checks, and broader independent quality checks are ongoing. |
 | **V1** | Deliver the complete reproducible engine and local tooling, a Studio quantization with documented lineage and independent validation, a clean installer with rollback, and a physically fit-tested printable enclosure with validated cooling. Qualify agreed throughput, latency, context, memory and quality milestones on representative workloads. |
 

@@ -49,9 +49,13 @@ shaderc 2026.4) and put its `bin/` first in `PATH`.
 ```sh
 git clone https://github.com/ronnyplayplace-bot/overlkd-hot-rod.git
 cd overlkd-hot-rod/engine
-git checkout v1.1.0
+git checkout v1.1.1
 make -j8 p36-server
 ```
+
+Updating from v1.1.0: run `git fetch --tags`, the same `git checkout v1.1.1` and
+`make -j8 p36-server`, then restart the server. Model files, shaders and commands
+stay the same.
 
 This builds `p36-server` and every `vulkan/*.spv` it loads (391 shaders).
 On the BC-250 it takes a few minutes. The binary is built with `-march=native`,
@@ -206,6 +210,19 @@ All values are fixed: `--ctx 131072`, `--prefill-chunk 512`, `--mtp-draft 5`, `q
 | `HR_KVTIER: cannot create …` | The directory in `HR_KVTIER_DIR` does not exist, is not writable, or its file system does not support `O_DIRECT` (e.g. tmpfs). Create it on the NVMe drive. |
 
 ## What we tested
+
+### v1.1.1
+
+Clean build on 15 Dec 2026 on the same BC-250 as below: `make -j6 p36-server` took
+34 s with one harmless compiler warning; all 391 shaders are byte-identical to
+our internal build. With HOTROD-CODER v2 (local copy), thinking on, a chain of
+four tool calls ran in the 64K profile (ready after 28 s) and in the everyday
+128K profile (25 s). Follow-up requests read only the new 15 tokens, with no
+re-read of the conversation. With our internal build of the same
+source, our 72-task coding test (64K, thinking off, greedy) gave 64/72, the same
+score as before the fix.
+
+Not tested: other boards and distributions, and the Hugging Face download.
 
 ### v1.1.0 with HOTROD-CODER v2
 

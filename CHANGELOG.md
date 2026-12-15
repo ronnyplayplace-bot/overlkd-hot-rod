@@ -1,5 +1,40 @@
 # Changelog
 
+## v1.1.1 – 2026-12-15 (bug-fix release)
+
+Recommended for everyone who uses v1.1.0 or v1.0.0-preview, above all for coding
+agents. Same shaders, same commands, same models; only the server has to be rebuilt.
+
+### Fixed
+- **Long pauses in agent sessions with thinking on.** After a tool call the
+  server compared its cache with a re-rendered version of the conversation.
+  The renderer writes `</think>` and the tool call with other blank lines than
+  the model does, so the texts differed and the whole conversation was read
+  again, often after every step. The server now keeps the generated turn and
+  puts it back into the next prompt exactly as it was.
+  Same agent task with thinking on, one run each on our BC-250: v1.1.0 re-read the
+  conversation 13 times (214 s, 37% of the run), v1.1.1 not once. A longer session
+  up to 118,895 tokens with 113 answers had no re-read after tool calls either.
+  When a client compacts or changes the history, that part is still read again.
+- **Prompts were split into the wrong tokens in some places.** Our text splitter
+  differed from the model's `tokenizer.json`: a `/` after punctuation and a line
+  break was cut off (`/**` after `}` became `/` + `**`), ` _name` and ` .name`
+  were split before instead of after the symbol, and every non-ASCII character
+  counted as a letter. The model then "saw" an invisible character or a double
+  space in its own code and sometimes started to write a zero-width space
+  (U+200B) into files. The splitter now follows the original rule exactly:
+  0 differences to the Hugging Face tokenizer in 266,465 test texts, including
+  all characters of the main Unicode ranges.
+- A `chat_template.jinja` that the built-in template evaluator does not support
+  is now reported in the log. Before, the server silently used its built-in Qwen format.
+
+### Good to know
+- Because prompts are now split correctly, greedy answers can differ from
+  v1.1.0. The benchmark numbers below were measured before this fix.
+- The template shipped with HOTROD-CODER v1 and v2 is one of the unsupported
+  ones. As before, the server uses the built-in Qwen format for them, and
+  `reasoning_effort` low, medium and high lead to the same prompt.
+
 ## v1.1.0 – 2026-12-15 (development release)
 
 Release 4 of the HOT ROD engine. Recommended model:

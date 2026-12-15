@@ -114,6 +114,8 @@ one MTP window at a time.
 
 ### v1.1.0
 
+Measured before the tokenizer fix of v1.1.1 (see the changelog).
+
 One BC-250 under CachyOS, GPU clock pinned to 1,850–2,000 MHz in each
 measurement window, chunk 512, `-ctk q8_0 -ctv q4_0`, MTP 5. Each line names its model.
 
@@ -187,6 +189,9 @@ model for plain decode/prefill numbers.
 
 ## Known limitations
 
+- The `chat_template.jinja` of HOTROD-CODER v1 and v2 is not supported by the
+  built-in template evaluator; the server logs this and uses its built-in Qwen
+  format. `reasoning_effort` low, medium and high therefore lead to the same prompt.
 - Built and tested only for the BC-250 (RDNA2 `gfx1013`, 40 CUs, RADV) with
   HOTROD-CODER v2 and v1 (BCQ). Other BCQ models of the same layout work in the
   bank-free and everyday profiles; the 128K bank plan accepts only
