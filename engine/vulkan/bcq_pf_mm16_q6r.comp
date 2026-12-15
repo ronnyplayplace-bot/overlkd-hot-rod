@@ -1,0 +1,279 @@
+#version 460
+/* PF2K: copy of the mm16 microbenchmark kernel, built with -DCODEC=7 -DSWAPMAP for
+ * the Q6R prefill GEMM (P36_PF2K=q); bit-identical to bcq_dense_q6r_mm in the microbench (microbenchmark).
+ * BCQ prefill dense GEMM "mm16": 128 rows x (TN*16) tokens x 32 K per step, 256 threads (wave32).
+ * Each thread owns 8 consecutive weight rows x TN tokens (TN/2 packed f16 token pairs), so one
+ * K pair costs 2+TN/4 ds_read_b128 for 4*TN v_pk_fma_f16 (old kernels: 4x8 tile, ~1.5 B LDS per pk-FMA).
+ * Double-buffered LDS panels, one barrier per 32-K step, global loads for step s+1 overlap step s.
+ * CODEC 7: q6r XCOAL weights + WHT-rotated F16 X (same buffers/push constants as bcq_dense_q6r_mm).
+ * CODEC 8: q8r row-major int8 weights + F32 X (same buffers/push constants as bcq_dense_q8r_mm).
+ * F32ACC=n: fold the f16 partial sums into f32 accumulators every n 32-K steps (0 = pure f16, as before).
+ * Must run with requiredSubgroupSize = 32. */
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
+#extension GL_EXT_control_flow_attributes : require
+
+#ifndef CODEC
+#define CODEC 7
+#endif
+#ifndef TN
+#define TN 8
+#endif
+#if TN != 8 && TN != 16
+#error "TN 8 or 16"
+#endif
+#ifndef F32ACC
+#define F32ACC 0
+#endif
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, binding = 0) readonly buffer W4 { uvec4 w4[]; };
+layout(std430, binding = 0) readonly buffer W2 { uvec2 w2[]; };
+layout(std430, binding = 0) readonly buffer W1 { uint  w1[]; };
+#if CODEC == 7
+layout(std430, binding = 1) readonly restrict buffer X4 { uvec4 x4[]; };   /* 8 halves */
+#else
+layout(std430, binding = 1) readonly restrict buffer X4 { vec4 xv[]; };
+#endif
+layout(std430, binding = 2) restrict buffer Y { float y[]; };
+
+layout(push_constant) uniform PC {
+    uint base_w;
+    uint N, K, M;
+#if CODEC == 7
+    uint hi_off_w;
+#endif
+    uint sc_off_w;
+    uint lpr;
+    uint flags;
+} pc;
+
+const uint BM = 128u;
+const uint TP = TN / 2u;          /* token pairs per thread */
+const uint BN = TN * 16u;         /* tokens per tile */
+const uint BNP = BN / 2u;         /* token pairs per tile */
+const uint KP = 16u;              /* K pairs per 32-K step */
+const uint A_STRIDE = BM;         /* f16vec2 per K pair row */
+const uint A_PANEL = KP * A_STRIDE;
+const uint B_PANEL = 32u * BNP;
+shared f16vec2 sa[2u * A_PANEL];  /* [kp][row]  (k even, k odd) */
+shared f16vec2 sb[2u * B_PANEL];  /* [k][token pair] */
+
+f16vec4 decode_q6_lo4(uint wq, uint h, f16vec2 d16) {
+    const f16vec2 bias = f16vec2(-1056.0hf);
+    const f16vec2 v0 = (unpackFloat2x16(( wq        & 0x000F000Fu) | ((h << 4u) & 0x00300030u) | 0x64006400u) + bias) * d16;
+    const f16vec2 v1 = (unpackFloat2x16(((wq >> 4u) & 0x000F000Fu) | ((h << 2u) & 0x00300030u) | 0x64006400u) + bias) * d16;
+    return f16vec4(v0, v1);
+}
+f16vec4 decode_q6_hi4(uint wq, uint h, f16vec2 d16) {
+    const f16vec2 bias = f16vec2(-1056.0hf);
+    const f16vec2 v0 = (unpackFloat2x16(((wq >>  8u) & 0x000F000Fu) | ( h        & 0x00300030u) | 0x64006400u) + bias) * d16;
+    const f16vec2 v1 = (unpackFloat2x16(((wq >> 12u) & 0x000F000Fu) | ((h >> 2u) & 0x00300030u) | 0x64006400u) + bias) * d16;
+    return f16vec4(v0, v1);
+}
+
+void main(void) {
+    const uint lid = gl_LocalInvocationID.x;
+    const uint row0 = gl_WorkGroupID.x * BM;
+    const uint col0 = gl_WorkGroupID.y * BN;
+
+    /* compute mapping: tr = 8-row group, tc = TN-token group */
+#ifdef SWAPMAP
+    const uint tr = lid >> 4u;
+    const uint tc = lid & 15u;
+#else
+    const uint tr = lid & 15u;
+    const uint tc = lid >> 4u;
+#endif
+
+    f16vec2 acc[8][TP];
+    [[unroll]] for (uint i = 0u; i < 8u; i++) [[unroll]] for (uint j = 0u; j < TP; j++) acc[i][j] = f16vec2(0.0hf);
+#if F32ACC > 0
+    vec2 acc32[8][TP];
+    [[unroll]] for (uint i = 0u; i < 8u; i++) [[unroll]] for (uint j = 0u; j < TP; j++) acc32[i][j] = vec2(0.0);
+#endif
+
+    /* ---- B (X) staging: thread = (token pair stp, 8-K group skg) ---- */
+    /* BNP pairs x 4 K-groups of 8 = BNP*4 jobs; 256 threads -> TN==8: 1 job, TN==4: half the threads idle... */
+    const uint stp = lid % BNP;
+    const uint skg0 = lid / BNP;
+    const uint SKS = 256u / BNP;         /* 4 for TN=8, 2 for TN=16 */
+    const uint NJ = (BNP * 4u) / 256u;   /* staging jobs per thread: 1 or 2 */
+    const uint tok_a = col0 + 2u * stp;
+    const bool ok_a = tok_a < pc.M;
+    const bool ok_b = tok_a + 1u < pc.M;
+
+#if CODEC == 7
+    /* ---- A staging (q6r XCOAL): 4 threads per row, rows r_lo and r_lo+64 ---- */
+    const uint r_lo = lid >> 2u;
+    const uint lane_li = lid & 3u;
+    const uint row_a = row0 + r_lo;
+    const uint row_b = row_a + 64u;
+    const bool ok_ra = row_a < pc.N;
+    const bool ok_rb = row_b < pc.N;
+    const uint row_a_s = ok_ra ? row_a : 0u;
+    const uint row_b_s = ok_rb ? row_b : 0u;
+    const uint nl = pc.K >> 5u;
+    const uint ng = pc.K >> 7u;
+    const uint w4_base = pc.base_w >> 2u;
+    const uint hi2_base = (pc.base_w + pc.hi_off_w) >> 1u;
+    const uint sc_base = pc.base_w + pc.sc_off_w;
+    const uint LPR = pc.lpr;
+    const uint lpr_shift = (LPR == 32u) ? 5u : 4u;
+    const uint q_shift = lpr_shift - 2u;
+    const uint j_mask = (LPR >> 2u) - 1u;
+    const uint xstride8 = pc.K >> 3u;    /* uvec4 (8 halves) per token */
+    const uint xa_row = (ok_a ? tok_a : 0u) * xstride8;
+    const uint xb_row = (ok_b ? tok_a + 1u : 0u) * xstride8;
+    const uint steps = pc.K >> 5u;
+
+    /* step s -> (tg = s>>2, q = s&3); K block kb = ((tg>>q_shift)<<lpr_shift | (tg&j_mask)) + q<<q_shift */
+    uvec4 wqa, wqb; uvec2 hwa, hwb; f16vec2 d16a, d16b;
+    uvec4 xra[NJ], xrb[NJ];
+    #define LOAD_W(tg) { \
+        wqa = w4[w4_base + row_a_s * nl + lane_li + 4u * (tg)]; \
+        wqb = w4[w4_base + row_b_s * nl + lane_li + 4u * (tg)]; \
+        hwa = w2[hi2_base + row_a_s * nl + lane_li + 4u * (tg)]; \
+        hwb = w2[hi2_base + row_b_s * nl + lane_li + 4u * (tg)]; \
+        const uint sia = row_a_s * ng + (tg); const uint sib = row_b_s * ng + (tg); \
+        const f16vec2 spa = unpackFloat2x16(w1[sc_base + (sia >> 1u)]); \
+        const f16vec2 spb = unpackFloat2x16(w1[sc_base + (sib >> 1u)]); \
+        d16a = ok_ra ? f16vec2((sia & 1u) == 0u ? spa.x : spa.y) : f16vec2(0.0hf); \
+        d16b = ok_rb ? f16vec2((sib & 1u) == 0u ? spb.x : spb.y) : f16vec2(0.0hf); }
+    #define KBLOCK(s) ((((((s) >> 2u) >> q_shift) << lpr_shift) | (((s) >> 2u) & j_mask)) + (((s) & 3u) << q_shift))
+    /* X: thread loads SK_PER halves for tokens a and b at K offset kb*32 + skg*SK_PER (TN==8 -> uvec4) */
+    #define LOAD_X(s) { const uint kb_ = KBLOCK(s); \
+        [[unroll]] for (uint n_ = 0u; n_ < NJ; n_++) { \
+        xra[n_] = ok_a ? x4[xa_row + kb_ * 4u + skg0 + n_ * SKS] : uvec4(0u); \
+        xrb[n_] = ok_b ? x4[xb_row + kb_ * 4u + skg0 + n_ * SKS] : uvec4(0u); } }
+
+    #define STORE(s, panel) { \
+        const uint q_ = (s) & 3u; \
+        const uint w0 = (q_ < 2u) ? ((q_ == 0u) ? wqa.x : wqa.y) : ((q_ == 2u) ? wqa.z : wqa.w); \
+        const uint w1v = (q_ < 2u) ? ((q_ == 0u) ? wqb.x : wqb.y) : ((q_ == 2u) ? wqb.z : wqb.w); \
+        const uint hw0 = ((q_ & 2u) == 0u) ? hwa.x : hwa.y; \
+        const uint hw1 = ((q_ & 2u) == 0u) ? hwb.x : hwb.y; \
+        const uint h0 = ((q_ & 1u) != 0u) ? (hw0 >> 8u) : hw0; \
+        const uint h1 = ((q_ & 1u) != 0u) ? (hw1 >> 8u) : hw1; \
+        const f16vec4 la = decode_q6_lo4(w0, h0, d16a), ha = decode_q6_hi4(w0, h0, d16a); \
+        const f16vec4 lb = decode_q6_lo4(w1v, h1, d16b), hb = decode_q6_hi4(w1v, h1, d16b); \
+        const uint ab = (panel) * A_PANEL + (lane_li * 4u) * A_STRIDE + r_lo; \
+        sa[ab] = la.xy; sa[ab + A_STRIDE] = la.zw; sa[ab + 2u * A_STRIDE] = ha.xy; sa[ab + 3u * A_STRIDE] = ha.zw; \
+        sa[ab + 64u] = lb.xy; sa[ab + A_STRIDE + 64u] = lb.zw; sa[ab + 2u * A_STRIDE + 64u] = hb.xy; sa[ab + 3u * A_STRIDE + 64u] = hb.zw; \
+        [[unroll]] for (uint n_ = 0u; n_ < NJ; n_++) { \
+        const uint bb = (panel) * B_PANEL + ((skg0 + n_ * SKS) * 8u) * BNP + stp; \
+        [[unroll]] for (uint e = 0u; e < 4u; e++) { \
+            const f16vec2 pa = unpackFloat2x16(xra[n_][e]); const f16vec2 pb = unpackFloat2x16(xrb[n_][e]); \
+            sb[bb + (2u * e) * BNP] = f16vec2(pa.x, pb.x); \
+            sb[bb + (2u * e + 1u) * BNP] = f16vec2(pa.y, pb.y); } } }
+#else /* CODEC 8 */
+    /* ---- A staging (q8r row-major int8): 2 threads per row, each 16 K of the 32-K step ---- */
+    const uint r_a = lid >> 1u;
+    const uint half_k = lid & 1u;
+    const uint row_r = row0 + r_a;
+    const bool ok_r = row_r < pc.N;
+    const uint row_s = ok_r ? row_r : 0u;
+    const uint nl = pc.K >> 4u;        /* uvec4 per row */
+    const uint ng = pc.K >> 7u;
+    const uint sc_base = pc.base_w + pc.sc_off_w;
+    const uint xstride4 = pc.K >> 2u;  /* vec4 per token */
+    const uint xa_row = (ok_a ? tok_a : 0u) * xstride4;
+    const uint xb_row = (ok_b ? tok_a + 1u : 0u) * xstride4;
+    const uint steps = pc.K >> 5u;
+    uvec4 wq; float dsc; vec4 xa0[NJ], xa1[NJ], xb0[NJ], xb1[NJ];
+    #define LOAD_W(s) { \
+        wq = w4[(pc.base_w >> 2u) + row_s * nl + 2u * (s) + half_k]; \
+        const uint si = row_s * ng + ((s) >> 2u); \
+        const f16vec2 sp = unpackFloat2x16(w1[sc_base + (si >> 1u)]); \
+        dsc = ok_r ? float((si & 1u) == 0u ? sp.x : sp.y) : 0.0; }
+    #define LOAD_X(s) { [[unroll]] for (uint n_ = 0u; n_ < NJ; n_++) { const uint xo = (s) * 8u + (skg0 + n_ * SKS) * 2u; \
+        xa0[n_] = ok_a ? xv[xa_row + xo] : vec4(0.0); xa1[n_] = ok_a ? xv[xa_row + xo + 1u] : vec4(0.0); \
+        xb0[n_] = ok_b ? xv[xb_row + xo] : vec4(0.0); xb1[n_] = ok_b ? xv[xb_row + xo + 1u] : vec4(0.0); } }
+    #define STORE(s, panel) { \
+        const uint ab = (panel) * A_PANEL + (half_k * 8u) * A_STRIDE + r_a; \
+        [[unroll]] for (uint e = 0u; e < 4u; e++) { \
+            const vec4 v = vec4(unpack8(int(wq[e]))) * dsc; \
+            sa[ab + (2u * e) * A_STRIDE] = f16vec2(v.xy); \
+            sa[ab + (2u * e + 1u) * A_STRIDE] = f16vec2(v.zw); } \
+        [[unroll]] for (uint n_ = 0u; n_ < NJ; n_++) { \
+        const uint bb = (panel) * B_PANEL + ((skg0 + n_ * SKS) * 8u) * BNP + stp; \
+        sb[bb + 0u * BNP] = f16vec2(xa0[n_].x, xb0[n_].x); sb[bb + 1u * BNP] = f16vec2(xa0[n_].y, xb0[n_].y); \
+        sb[bb + 2u * BNP] = f16vec2(xa0[n_].z, xb0[n_].z); sb[bb + 3u * BNP] = f16vec2(xa0[n_].w, xb0[n_].w); \
+        sb[bb + 4u * BNP] = f16vec2(xa1[n_].x, xb1[n_].x); sb[bb + 5u * BNP] = f16vec2(xa1[n_].y, xb1[n_].y); \
+        sb[bb + 6u * BNP] = f16vec2(xa1[n_].z, xb1[n_].z); sb[bb + 7u * BNP] = f16vec2(xa1[n_].w, xb1[n_].w); } }
+#endif
+
+    /* prologue */
+#if CODEC == 7
+    LOAD_W(0u);
+#else
+    LOAD_W(0u);
+#endif
+    LOAD_X(0u);
+    STORE(0u, 0u);
+    barrier();
+
+    for (uint s = 0u; s < steps; s++) {
+        const uint panel = s & 1u;
+        const uint sn = s + 1u;
+        const bool more = sn < steps;
+#ifdef NOLOAD
+        if (false) {
+#else
+        if (more) {
+#endif
+#if CODEC == 7
+            if ((sn & 3u) == 0u) LOAD_W(sn >> 2u);
+#else
+            LOAD_W(sn);
+#endif
+            LOAD_X(sn);
+        }
+        const uint abase = panel * A_PANEL + tr * 8u;
+        const uint bbase = panel * B_PANEL + tc * TP;
+        [[unroll]] for (uint kp = 0u; kp < KP; kp++) {
+            f16vec2 a[8];
+            [[unroll]] for (uint i = 0u; i < 8u; i++) a[i] = sa[abase + kp * A_STRIDE + i];
+            f16vec2 b0[TP], b1[TP];
+            [[unroll]] for (uint j = 0u; j < TP; j++) b0[j] = sb[bbase + (2u * kp) * BNP + j];
+            [[unroll]] for (uint j = 0u; j < TP; j++) b1[j] = sb[bbase + (2u * kp + 1u) * BNP + j];
+            [[unroll]] for (uint i = 0u; i < 8u; i++)
+                [[unroll]] for (uint j = 0u; j < TP; j++)
+                    acc[i][j] = fma(f16vec2(a[i].x), b0[j], fma(f16vec2(a[i].y), b1[j], acc[i][j]));
+        }
+#if F32ACC > 0
+        if ((sn % F32ACC) == 0u || !more) {
+            [[unroll]] for (uint i = 0u; i < 8u; i++) [[unroll]] for (uint j = 0u; j < TP; j++) {
+                acc32[i][j] += vec2(acc[i][j]);
+                acc[i][j] = f16vec2(0.0hf);
+            }
+        }
+#endif
+#ifndef NOLOAD
+        if (more) STORE(sn, panel ^ 1u);
+        barrier();
+#endif
+    }
+
+    /* epilogue: thread rows row0 + tr*8 + i, tokens col0 + tc*TN + t */
+    [[unroll]] for (uint j = 0u; j < TP; j++) {
+        [[unroll]] for (uint h = 0u; h < 2u; h++) {
+            const uint tok = col0 + tc * TN + 2u * j + h;
+            if (tok >= pc.M) continue;
+            [[unroll]] for (uint i = 0u; i < 8u; i++) {
+                const uint row = row0 + tr * 8u + i;
+                if (row >= pc.N) continue;
+#if F32ACC > 0
+                const float v = h == 0u ? acc32[i][j].x : acc32[i][j].y;
+#else
+                const float v = float(h == 0u ? acc[i][j].x : acc[i][j].y);
+#endif
+                const uint idx = tok * pc.N + row;
+                if ((pc.flags & 1u) != 0u) y[idx] += v;
+                else y[idx] = v;
+            }
+        }
+    }
+}

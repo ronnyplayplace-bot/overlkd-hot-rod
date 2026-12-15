@@ -1,0 +1,120 @@
+#version 460
+/* PF2K: delta-net prefill scan, CPT state columns per thread.
+ * Same arithmetic per column as delta_net_decode_reg_bias2.comp (P36_STATE_F16, LANES=8, 16 rows per
+ * lane, identical fma order and clustered reductions, no bridge rounding because it is only used for
+ * n_tok > 4) -> bit-identical output and state.  The decode kernel gives every thread one column and
+ * re-loads the 32 q/k values per token in every column thread; here one thread owns CPT columns and
+ * loads q/k once for all of them (CPT x fewer vector-memory instructions per token).
+ * Dispatch: (n_heads, 128 / (8 * CPT * WCOLS), 1), local_size_x = 8 * WCOLS. */
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_clustered : require
+#extension GL_EXT_control_flow_attributes : require
+
+#ifndef CPT
+#define CPT 4
+#endif
+#ifndef WCOLS
+#define WCOLS 8          /* column-threads per workgroup -> 8 * WCOLS threads */
+#endif
+
+layout(local_size_x = (8 * WCOLS), local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) buffer State { float16_t s[]; };
+layout(set = 0, binding = 1) readonly buffer Qbuf { float q[]; };
+layout(set = 0, binding = 2) readonly buffer Kbuf { float k[]; };
+layout(set = 0, binding = 3) readonly buffer Vbuf { float v[]; };
+layout(set = 0, binding = 4) readonly buffer GB { float gb[]; };
+layout(set = 0, binding = 5) writeonly buffer Output { float y[]; };
+
+layout(push_constant) uniform Push {
+    uint n_heads;
+    uint state_dim;
+    uint n_tok;
+} pc;
+
+const uint N = 128u;
+const uint LANES = 8u;
+const uint ROWS = N / LANES;
+
+void main(void) {
+    const uint h = gl_WorkGroupID.x;
+    const uint lid = gl_LocalInvocationID.x;
+    const uint lane = lid & (LANES - 1u);
+    const uint j0 = (gl_WorkGroupID.y * WCOLS + lid / LANES) * CPT;
+    if (h >= pc.n_heads || pc.state_dim != N) return;
+
+    const uint mat = h * N * N;
+    float state[CPT][ROWS];
+    [[unroll]] for (uint r = 0u; r < ROWS; r++)
+        [[unroll]] for (uint c = 0u; c < CPT; c++)
+            state[c][r] = float(s[mat + (r * LANES + lane) * N + j0 + c]);
+
+    const float norm = inversesqrt(float(N));
+#ifdef PF
+    /* software pipelining: token tok+1's q/k/v/gates are loaded while token tok is computed
+     * (the loads do not depend on the state chain); arithmetic unchanged */
+    float nk[ROWS], nq[ROWS], nv[CPT], ndecay, nbeta;
+    {
+        const uint vec = h * N;
+        [[unroll]] for (uint r = 0u; r < ROWS; r++) { nk[r] = k[vec + r * LANES + lane]; nq[r] = q[vec + r * LANES + lane]; }
+        [[unroll]] for (uint c = 0u; c < CPT; c++) nv[c] = v[vec + j0 + c];
+        ndecay = gb[h]; nbeta = gb[pc.n_heads + h];
+    }
+#endif
+    for (uint tok = 0u; tok < pc.n_tok; tok++) {
+        const uint vec = tok * pc.n_heads * N + h * N;
+#ifdef PF
+        float kr[ROWS], qr[ROWS], vj[CPT];
+        [[unroll]] for (uint r = 0u; r < ROWS; r++) { kr[r] = nk[r]; qr[r] = nq[r]; }
+        [[unroll]] for (uint c = 0u; c < CPT; c++) vj[c] = nv[c];
+        const float decay = ndecay, beta = nbeta;
+        {
+            const uint tn = min(tok + 1u, pc.n_tok - 1u);
+            const uint vn = tn * pc.n_heads * N + h * N;
+            [[unroll]] for (uint r = 0u; r < ROWS; r++) { nk[r] = k[vn + r * LANES + lane]; nq[r] = q[vn + r * LANES + lane]; }
+            [[unroll]] for (uint c = 0u; c < CPT; c++) nv[c] = v[vn + j0 + c];
+            ndecay = gb[tn * 2u * pc.n_heads + h]; nbeta = gb[tn * 2u * pc.n_heads + pc.n_heads + h];
+        }
+#else
+        const float decay = gb[tok * 2u * pc.n_heads + h];
+        const float beta = gb[tok * 2u * pc.n_heads + pc.n_heads + h];
+        float qr[ROWS];
+        float kr[ROWS];
+        [[unroll]] for (uint r = 0u; r < ROWS; r++) {
+            const uint i = r * LANES + lane;
+            kr[r] = k[vec + i];
+            qr[r] = q[vec + i];
+        }
+        float vj[CPT];
+        [[unroll]] for (uint c = 0u; c < CPT; c++) vj[c] = v[vec + j0 + c];
+#endif
+        float sk[CPT];
+        [[unroll]] for (uint c = 0u; c < CPT; c++) {
+            sk[c] = 0.0;
+            [[unroll]] for (uint r = 0u; r < ROWS; r++) {
+                state[c][r] *= decay;
+                sk[c] = fma(state[c][r], kr[r], sk[c]);
+            }
+        }
+        [[unroll]] for (uint c = 0u; c < CPT; c++) sk[c] = subgroupClusteredAdd(sk[c], LANES);
+        float outj[CPT];
+        [[unroll]] for (uint c = 0u; c < CPT; c++) {
+            const float d = (vj[c] - sk[c]) * beta;
+            outj[c] = 0.0;
+            [[unroll]] for (uint r = 0u; r < ROWS; r++) {
+                state[c][r] = fma(kr[r], d, state[c][r]);
+                outj[c] = fma(state[c][r], qr[r], outj[c]);
+            }
+        }
+        [[unroll]] for (uint c = 0u; c < CPT; c++) outj[c] = subgroupClusteredAdd(outj[c], LANES);
+        if (lane == 0u) {
+            [[unroll]] for (uint c = 0u; c < CPT; c++) y[vec + j0 + c] = outj[c] * norm;
+        }
+    }
+
+    [[unroll]] for (uint r = 0u; r < ROWS; r++)
+        [[unroll]] for (uint c = 0u; c < CPT; c++)
+            s[mat + (r * LANES + lane) * N + j0 + c] = float16_t(state[c][r]);
+}

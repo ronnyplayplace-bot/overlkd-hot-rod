@@ -1,0 +1,128 @@
+#version 460
+/* Split-K small-M Q6R (XCOAL) GEMM, same structure as sk_q8r.comp: lane = output row, X (the
+ * production x16 buffer, already XCOAL-permuted FP16) read with wave-uniform addresses -> SGPRs,
+ * weights decoded exactly like bcq_dense.comp (magic bias 0x6400, -1056), packed FP16 products,
+ * FP16 partial chains of FOLD products per half, then folded into F32 with the group scale.
+ * WAVES waves share RB rows and split K; LDS reduction; grid = (N/RB, S, ceil(M/BM)).
+ * Bindings as production: 0 weights, 1 x16, 2 Y, 3 cb (unused). Push: base_w,N,K,M,hi_off_w,sc_off_w,lpr,flags,S. */
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_control_flow_attributes : require
+
+#ifndef BM
+#define BM 16
+#endif
+#ifndef WAVES
+#define WAVES 8
+#endif
+
+layout(local_size_x = 32 * WAVES) in;
+
+layout(std430, binding = 0) readonly restrict buffer W4 { uvec4 w4[]; };
+layout(std430, binding = 0) readonly restrict buffer W2 { uvec2 w2[]; };
+layout(std430, binding = 0) readonly restrict buffer W1 { uint  w1[]; };
+layout(std430, binding = 1) readonly restrict buffer X4 { uvec4 x4[]; };
+layout(std430, binding = 2) buffer Y { float y[]; };
+layout(std430, binding = 3) readonly buffer CB { uint cb[]; };
+
+layout(push_constant) uniform PC {
+    uint base_w, N, K, M, hi_off_w, sc_off_w, lpr, flags, S;
+} pc;
+
+shared float red[WAVES][BM][32];
+/* per wave weight staging for one 128-k block: 32 rows x (4 lo uvec4 + 2 hi uvec4), swizzled */
+shared uvec4 shl[WAVES * 32 * 4];
+shared uvec4 shh[WAVES * 32 * 2];
+
+void main() {
+    const uint lane = gl_SubgroupInvocationID;
+    const uint wave = gl_SubgroupID;
+    const uint m0 = gl_WorkGroupID.z * uint(BM);
+    const uint Mt = min(pc.M - m0, uint(BM));
+    const uint row_blk = gl_WorkGroupID.x * 32u;
+    const uint row = min(row_blk + lane, pc.N - 1u);
+
+    const uint nl = pc.K >> 5u;                 /* uvec4 (32 weights) per row */
+    const uint ng = pc.K >> 7u;
+    const uint k8 = pc.K >> 3u;                 /* x16 uvec4 per token */
+    const uint LPR = pc.lpr;
+    const uint nchunk = pc.S * uint(WAVES);
+    const uint lc = nl / nchunk;                /* uvec4 per chunk, multiple of 4 */
+    const uint c = gl_WorkGroupID.y * uint(WAVES) + wave;
+    const uint row_w4 = (pc.base_w >> 2u) + row * nl;
+    const uint row_hi2 = ((pc.base_w + pc.hi_off_w) >> 1u) + row * nl;
+    const f16vec2 bias = f16vec2(-1056.0hf);
+
+    float acc[BM];
+    [[unroll]] for (uint t = 0u; t < uint(BM); t++) acc[t] = 0.0;
+
+    const uint bw4 = pc.base_w >> 2u;
+    const uint bh4 = (pc.base_w + pc.hi_off_w) >> 2u;   /* hi as uvec4 (2 lanes-units each) */
+    for (uint ib = 0u; ib < lc; ib += 4u) {
+        const uint li0 = c * lc + ib;                    /* first uvec4 of this 128-k block */
+        [[unroll]] for (uint i = 0u; i < 4u; i++) {      /* lo: 32 rows x 4 pieces */
+            const uint idx = i * 32u + lane, rl = idx >> 2u, pz = idx & 3u;
+            const uint rr = min(row_blk + rl, pc.N - 1u);
+            shl[(wave * 32u + rl) * 4u + (pz ^ (rl & 3u))] = w4[bw4 + rr * nl + li0 + pz];
+        }
+        [[unroll]] for (uint i = 0u; i < 2u; i++) {      /* hi: 32 rows x 2 pieces (uvec4 = 2 uvec2) */
+            const uint idx = i * 32u + lane, rl = idx >> 1u, pz = idx & 1u;
+            const uint rr = min(row_blk + rl, pc.N - 1u);
+            shh[(wave * 32u + rl) * 2u + (pz ^ (rl & 1u))] = w4[bh4 + ((rr * nl + li0) >> 1u) + pz];
+        }
+        subgroupMemoryBarrierShared();
+        subgroupBarrier();
+        const uint si = row * ng + (li0 >> 2u);
+        const f16vec2 sp = unpackFloat2x16(w1[pc.base_w + pc.sc_off_w + (si >> 1u)]);
+        const float sc = float((si & 1u) == 0u ? sp.x : sp.y);
+        [[unroll]] for (uint i2 = 0u; i2 < 4u; i2++) {
+        const uint li = li0 + i2;
+        const uvec4 w = shl[(wave * 32u + lane) * 4u + (i2 ^ (lane & 3u))];
+        const uvec4 h4 = shh[(wave * 32u + lane) * 2u + ((i2 >> 1u) ^ (lane & 1u))];
+        const uvec2 hv = (i2 & 1u) != 0u ? h4.zw : h4.xy;
+        f16vec2 wv[4][4];
+        [[unroll]] for (uint q = 0u; q < 4u; q++) {
+            const uint wq = w[q];
+            const uint hw = (q < 2u) ? hv.x : hv.y;
+            const uint h = ((q & 1u) != 0u) ? (hw >> 8u) : hw;
+            wv[q][0] = unpackFloat2x16(( wq         & 0x000F000Fu) | ((h << 4u) & 0x00300030u) | 0x64006400u) + bias;
+            wv[q][1] = unpackFloat2x16(((wq >>  4u) & 0x000F000Fu) | ((h << 2u) & 0x00300030u) | 0x64006400u) + bias;
+            wv[q][2] = unpackFloat2x16(((wq >>  8u) & 0x000F000Fu) | ( h        & 0x00300030u) | 0x64006400u) + bias;
+            wv[q][3] = unpackFloat2x16(((wq >> 12u) & 0x000F000Fu) | ((h >> 2u) & 0x00300030u) | 0x64006400u) + bias;
+        }
+        const uint t_ = li / LPR, j_ = li % LPR;
+        [[unroll]] for (uint t = 0u; t < uint(BM); t++) {
+            {
+                const uint xb = min(m0 + t, pc.M - 1u) * k8 + t_ * 4u * LPR + j_;
+                f16vec2 a[4] = f16vec2[4](f16vec2(0.0hf), f16vec2(0.0hf), f16vec2(0.0hf), f16vec2(0.0hf));
+                [[unroll]] for (uint q = 0u; q < 4u; q++) {
+                    const uvec4 xv = x4[xb + q * LPR];
+                    a[0] = fma(wv[q][0], unpackFloat2x16(xv.x), a[0]);
+                    a[1] = fma(wv[q][1], unpackFloat2x16(xv.y), a[1]);
+                    a[2] = fma(wv[q][2], unpackFloat2x16(xv.z), a[2]);
+                    a[3] = fma(wv[q][3], unpackFloat2x16(xv.w), a[3]);
+                }
+                acc[t] += sc * (float(a[0].x) + float(a[0].y) + float(a[1].x) + float(a[1].y)
+                              + float(a[2].x) + float(a[2].y) + float(a[3].x) + float(a[3].y));
+            }
+        }
+        }
+        subgroupMemoryBarrierShared();
+        subgroupBarrier();
+    }
+    barrier();
+
+    [[unroll]] for (uint t = 0u; t < uint(BM); t++) red[wave][t][lane] = acc[t];
+    barrier();
+    for (uint o = gl_LocalInvocationID.x; o < uint(32 * BM); o += uint(32 * WAVES)) {
+        const uint l = o & 31u, t = o >> 5u;
+        const uint rr = row_blk + l;
+        if (t >= Mt || rr >= pc.N) continue;
+        float s = 0.0;
+        [[unroll]] for (uint w = 0u; w < uint(WAVES); w++) s += red[w][t][l];
+        const uint m = m0 + t;
+        if (pc.S > 1u) y[(gl_WorkGroupID.y * pc.M + m) * pc.N + rr] = s;
+        else if ((pc.flags & 1u) != 0u) y[m * pc.N + rr] += s;
+        else y[m * pc.N + rr] = s;
+    }
+}

@@ -2,6 +2,9 @@ comma := ,
 CC ?= cc
 CXX ?= c++
 GLSLC ?= ./glslc
+# HOT ROD: the production BCQ decode kernels are compiled with the real
+# shaderc glslc (optimizer on); everything else keeps the glslangValidator front end.
+GLSLC_OPT ?= glslc
 .DEFAULT_GOAL := all
 
 NATIVE_CPU_FLAG ?= -march=native
@@ -31,7 +34,7 @@ LLAMA_LDLIBS := -lstdc++ -fopenmp
 # Split translation units keep their fragments under src/<module>/. The fragments
 # include project headers by bare name, so the tree root and each module directory
 # must be on the quoted-include search path for every compile.
-SRC_INCS := -I. -Isrc/core -Isrc/server -Isrc/agent -Isrc/vulkan
+SRC_INCS := -I. -Isrc/core -Isrc/server -Isrc/agent -Isrc/vulkan -Ithird_party/vulkan-headers
 CPU_CFLAGS := $(filter-out -ffast-math,$(CFLAGS)) -D_GNU_SOURCE -fno-finite-math-only -DP36_NO_GPU $(SRC_INCS)
 GPU_CFLAGS := $(CFLAGS) -D_GNU_SOURCE -fno-finite-math-only $(SRC_INCS)
 VULKAN_CFLAGS ?=
@@ -106,6 +109,18 @@ VULKAN_SHADERS := \
 	vulkan/delta_net_decode.spv \
 	vulkan/delta_net_decode_reg.spv \
 	vulkan/delta_net_decode_reg_f16.spv \
+	vulkan/delta_net_prefill_c4w8.spv \
+	vulkan/delta_net_prefill_c2w8.spv \
+	vulkan/delta_net_prefill_c4w4.spv \
+	vulkan/delta_net_prefill_c8w4.spv \
+	vulkan/delta_net_prefill_c2w8pf.spv \
+	vulkan/delta_net_prefill_c1w8pf.spv \
+	vulkan/delta_net_prefill_c1w32pf.spv \
+	vulkan/bcq_moe_gate_up_rr.spv \
+	vulkan/bcq_pf_mm16_q6r.spv \
+	vulkan/bcq_moe_gate_up_g128.spv \
+	vulkan/bcq_pf_q8r_mm_x16.spv \
+	vulkan/bcq_pf_f32_to_f16.spv \
 	vulkan/attn_scores.spv \
 	vulkan/attn_post.spv \
 	vulkan/attn_reduce.spv \
@@ -132,6 +147,7 @@ VULKAN_SHADERS := \
 	vulkan/rms_norm_rope_kv_qwen_quant.spv \
 	vulkan/top2.spv \
 	vulkan/argmax_rows.spv \
+	vulkan/argmax_rows_vals.spv \
 	vulkan/logits_penalize_rows.spv \
 	vulkan/spec_logits_pack.spv \
 	vulkan/topk8.spv \
@@ -348,6 +364,8 @@ VULKAN_SHADERS := \
 	vulkan/bcq_dense_q6r_m8.spv \
 	vulkan/bcq_dense_q6r_m16.spv \
 	vulkan/bcq_dense_q6r_mm.spv \
+	vulkan/bcq_dense_q6r_mm_pitch33_pingpong.spv \
+	vulkan/bcq_dense_q6r_mm_pitch33.spv \
 	vulkan/bcq_dense_q8r.spv \
 	vulkan/bcq_dense_q8r_f32.spv \
 	vulkan/bcq_dense_q8r_f32_w64.spv \
@@ -357,12 +375,25 @@ VULKAN_SHADERS := \
 	vulkan/bcq_dense_q8r_f32_m4.spv \
 	vulkan/bcq_dense_q8r_f32_m8.spv \
 	vulkan/bcq_dense_q8r_f32_m16.spv \
+	vulkan/bcq_sk_q8r.spv \
+	vulkan/bcq_sk_q8r_perm.spv \
+	vulkan/bcq_sk_q8r_w2.spv \
+	vulkan/bcq_sk_q8r_w4.spv \
+	vulkan/bcq_sk_q8r_b16.spv \
+	vulkan/bcq_sk_mm_q8r.spv \
+	vulkan/bcq_sk_q6r.spv \
+	vulkan/bcq_sk_red.spv \
+	vulkan/bcq_sk_red_hclo.spv \
+	vulkan/bcq_sk_hcup.spv \
 	vulkan/bcq_dense_q8r_mm.spv \
+	vulkan/bcq_dense_q8r_mm_pitch33_pingpong.spv \
+	vulkan/bcq_dense_q8r_mm_pitch33.spv \
 	vulkan/bcq_dense_q8r_perm_m1.spv \
 	vulkan/bcq_dense_q8r_perm_m2.spv \
 	vulkan/bcq_dense_q8r_perm_m4.spv \
 	vulkan/bcq_dense_q8r_perm_m8.spv \
 	vulkan/bcq_dense_q8r_perm_mm.spv \
+	vulkan/bcq_dense_q8r_perm_mm_pitch33.spv \
 	vulkan/bcq_hc_down_lo.spv \
 	vulkan/bcq_hc_down_lo_m2.spv \
 	vulkan/bcq_hc_down_lo_m4.spv \
@@ -378,13 +409,18 @@ VULKAN_SHADERS := \
 	vulkan/bcq_fh_lmhead.spv \
 	vulkan/bcq_fh_top2.spv \
 	vulkan/bcq_fh_topk.spv \
+	vulkan/bcq_fh_topk_sort.spv \
 	vulkan/qwen4_mtp_add.spv \
 	vulkan/bcq_moe_gate_up.spv \
 	vulkan/bcq_moe_down.spv \
 	vulkan/bcq_moe_down_tail.spv \
+	vulkan/bcq_moe_gate_up_mf.spv \
+	vulkan/bcq_moe_down_tail_mf.spv \
 	vulkan/bcq_moe_tiles.spv \
 	vulkan/bcq_moe_gate_up_grp.spv \
+	vulkan/bcq_moe_gate_up_grp_pitch33.spv \
 	vulkan/bcq_moe_down_grp.spv \
+	vulkan/bcq_moe_down_grp_pitch33.spv \
 	vulkan/bcq_moe_reduce.spv \
 	vulkan/delta_qk_hf.spv \
 	vulkan/delta_qkv_hf.spv
@@ -411,11 +447,11 @@ vulkan/bcq_dense_nf4b_m16.spv: vulkan/bcq_dense.comp
 vulkan/bcq_dense_q6r.spv: vulkan/bcq_dense.comp
 	$(GLSLC) --target-env=vulkan1.3 -O -DCODEC=7 -DBM=1 -o $@ $<
 
-vulkan/bcq_dense_q6r_m2.spv: vulkan/bcq_dense.comp
-	$(GLSLC) --target-env=vulkan1.3 -O -DCODEC=7 -DBM=2 -o $@ $<
+vulkan/bcq_dense_q6r_m2.spv: vulkan/bcq_dense_wave.comp
+	$(GLSLC_OPT) --target-env=vulkan1.3 -O -DCODEC=7 -DBM=2 -o $@ $<
 
-vulkan/bcq_dense_q6r_m4.spv: vulkan/bcq_dense.comp
-	$(GLSLC) --target-env=vulkan1.3 -O -DCODEC=7 -DBM=4 -o $@ $<
+vulkan/bcq_dense_q6r_m4.spv: vulkan/bcq_dense_wave.comp
+	$(GLSLC_OPT) --target-env=vulkan1.3 -O -DCODEC=7 -DBM=4 -o $@ $<
 
 vulkan/bcq_dense_q6r_m8.spv: vulkan/bcq_dense.comp
 	$(GLSLC) --target-env=vulkan1.3 -O -DCODEC=7 -DBM=8 -o $@ $<
@@ -423,13 +459,28 @@ vulkan/bcq_dense_q6r_m8.spv: vulkan/bcq_dense.comp
 vulkan/bcq_dense_q6r_m16.spv: vulkan/bcq_dense.comp
 	$(GLSLC) --target-env=vulkan1.3 -O -DCODEC=7 -DBM=16 -o $@ $<
 
-vulkan/bcq_dense_q6r_mm.spv: vulkan/bcq_dense_q6r_mm.comp
+vulkan/bcq_dense_q6r_mm.spv: vulkan/bcq_dense_q6r_mm_pitch33.comp
 	$(GLSLC) --target-env=vulkan1.3 -O -o $@ $<
 
-vulkan/bcq_dense_q8r_mm.spv: vulkan/bcq_dense_q8r_mm.comp
+vulkan/bcq_dense_q6r_mm_pitch33.spv: vulkan/bcq_dense_q6r_mm_pitch33.comp
+	$(GLSLC) --target-env=vulkan1.3 -O -o $@ $<
+
+vulkan/bcq_dense_q6r_mm_pitch33_pingpong.spv: vulkan/bcq_dense_q6r_mm_pitch33_pingpong.comp
+	$(GLSLC) --target-env=vulkan1.3 -O -o $@ $<
+
+vulkan/bcq_dense_q8r_mm.spv: vulkan/bcq_dense_q8r_mm_pitch33.comp
+	$(GLSLC) --target-env=vulkan1.3 -O -o $@ $<
+
+vulkan/bcq_dense_q8r_mm_pitch33.spv: vulkan/bcq_dense_q8r_mm_pitch33.comp
+	$(GLSLC) --target-env=vulkan1.3 -O -o $@ $<
+
+vulkan/bcq_dense_q8r_mm_pitch33_pingpong.spv: vulkan/bcq_dense_q8r_mm_pitch33_pingpong.comp
 	$(GLSLC) --target-env=vulkan1.3 -O -o $@ $<
 
 vulkan/bcq_dense_q8r_perm_mm.spv: vulkan/bcq_dense_q8r_mm.comp
+	$(GLSLC) --target-env=vulkan1.3 -O -DOUT_PERM -o $@ $<
+
+vulkan/bcq_dense_q8r_perm_mm_pitch33.spv: vulkan/bcq_dense_q8r_mm_pitch33.comp
 	$(GLSLC) --target-env=vulkan1.3 -O -DOUT_PERM -o $@ $<
 
 vulkan/bcq_hc_down_lo.spv: vulkan/bcq_q8r_1row.comp
@@ -465,11 +516,11 @@ vulkan/bcq_dense_q8r_f32_w64_m2.spv: vulkan/bcq_q8r_1row.comp
 vulkan/bcq_dense_q8r_f32_w64_m4.spv: vulkan/bcq_q8r_1row.comp
 	$(GLSLC) --target-env=vulkan1.3 -O -DBM=4 -DRN=4 -o $@ $<
 
-vulkan/bcq_dense_q8r_f32_m2.spv: vulkan/bcq_dense_f32in.comp
-	$(GLSLC) --target-env=vulkan1.3 -O -DCODEC=8 -DBM=2 -DRN=2 -o $@ $<
+vulkan/bcq_dense_q8r_f32_m2.spv: vulkan/bcq_dense_f32in_wave.comp
+	$(GLSLC_OPT) --target-env=vulkan1.3 -O -DCODEC=8 -DBM=2 -DRN=2 -o $@ $<
 
-vulkan/bcq_dense_q8r_f32_m4.spv: vulkan/bcq_dense_f32in.comp
-	$(GLSLC) --target-env=vulkan1.3 -O -DCODEC=8 -DBM=4 -DRN=4 -o $@ $<
+vulkan/bcq_dense_q8r_f32_m4.spv: vulkan/bcq_dense_f32in_wave.comp
+	$(GLSLC_OPT) --target-env=vulkan1.3 -O -DCODEC=8 -DBM=4 -DRN=4 -o $@ $<
 
 vulkan/bcq_dense_q8r_f32_m8.spv: vulkan/bcq_dense_f32in.comp
 	$(GLSLC) --target-env=vulkan1.3 -O -DCODEC=8 -DBM=8 -o $@ $<
@@ -477,14 +528,45 @@ vulkan/bcq_dense_q8r_f32_m8.spv: vulkan/bcq_dense_f32in.comp
 vulkan/bcq_dense_q8r_f32_m16.spv: vulkan/bcq_dense_f32in.comp
 	$(GLSLC) --target-env=vulkan1.3 -O -DCODEC=8 -DBM=16 -o $@ $<
 
+# split-K small-M GEMMs (P36_BCQ_SPLITK)
+vulkan/bcq_sk_q8r.spv: vulkan/bcq_sk_q8r.comp
+	$(GLSLC_OPT) --target-env=vulkan1.3 -O -DBM=8 -DWST -DNOBR -o $@ $<
+
+vulkan/bcq_sk_q8r_perm.spv: vulkan/bcq_sk_q8r.comp
+	$(GLSLC_OPT) --target-env=vulkan1.3 -O -DBM=8 -DWST -DNOBR -DOUT_PERM -o $@ $<
+
+vulkan/bcq_sk_q8r_w2.spv: vulkan/bcq_sk_q8r.comp
+	$(GLSLC_OPT) --target-env=vulkan1.3 -O -DBM=8 -DWST -DNOBR -DWAVES=2 -o $@ $<
+
+vulkan/bcq_sk_q8r_w4.spv: vulkan/bcq_sk_q8r.comp
+	$(GLSLC_OPT) --target-env=vulkan1.3 -O -DBM=8 -DWST -DNOBR -DWAVES=4 -o $@ $<
+
+vulkan/bcq_sk_q8r_b16.spv: vulkan/bcq_sk_q8r.comp
+	$(GLSLC_OPT) --target-env=vulkan1.3 -O -DBM=16 -DWST -DNOBR -o $@ $<
+
+vulkan/bcq_sk_mm_q8r.spv: vulkan/bcq_sk_mm_q8r.comp
+	$(GLSLC) --target-env=vulkan1.3 -O -o $@ $<
+
+vulkan/bcq_sk_q6r.spv: vulkan/bcq_sk_q6r.comp
+	$(GLSLC_OPT) --target-env=vulkan1.3 -O -DBM=8 -o $@ $<
+
+vulkan/bcq_sk_red.spv: vulkan/bcq_sk_red.comp
+	$(GLSLC_OPT) --target-env=vulkan1.3 -O -o $@ $<
+
+vulkan/bcq_sk_red_hclo.spv: vulkan/bcq_sk_red.comp
+	$(GLSLC_OPT) --target-env=vulkan1.3 -O -DHC_LO -o $@ $<
+
+vulkan/bcq_sk_hcup.spv: vulkan/bcq_sk_hcup.comp
+	$(GLSLC_OPT) --target-env=vulkan1.3 -O -o $@ $<
+
 vulkan/bcq_dense_q8r_perm_m1.spv: vulkan/bcq_dense_f32in.comp
 	$(GLSLC) --target-env=vulkan1.3 -O -DCODEC=8 -DBM=1 -DOUT_PERM -o $@ $<
 
-vulkan/bcq_dense_q8r_perm_m2.spv: vulkan/bcq_dense_f32in.comp
-	$(GLSLC) --target-env=vulkan1.3 -O -DCODEC=8 -DBM=2 -DRN=2 -DOUT_PERM -o $@ $<
+vulkan/bcq_dense_q8r_perm_m2.spv: vulkan/bcq_dense_f32in_wave.comp
+	$(GLSLC_OPT) --target-env=vulkan1.3 -O -DCODEC=8 -DBM=2 -DRN=2 -DOUT_PERM -o $@ $<
 
-vulkan/bcq_dense_q8r_perm_m4.spv: vulkan/bcq_dense_f32in.comp
-	$(GLSLC) --target-env=vulkan1.3 -O -DCODEC=8 -DBM=4 -DRN=4 -DOUT_PERM -o $@ $<
+vulkan/bcq_dense_q8r_perm_m4.spv: vulkan/bcq_dense_f32in_wave.comp
+	$(GLSLC_OPT) --target-env=vulkan1.3 -O -DCODEC=8 -DBM=4 -DRN=4 -DOUT_PERM -o $@ $<
 
 vulkan/bcq_dense_q8r_perm_m8.spv: vulkan/bcq_dense_f32in.comp
 	$(GLSLC) --target-env=vulkan1.3 -O -DCODEC=8 -DBM=8 -DOUT_PERM -o $@ $<
@@ -519,22 +601,46 @@ vulkan/bcq_fh_topk.spv: vulkan/bcq_fh_topk.comp
 vulkan/qwen4_mtp_add.spv: vulkan/qwen4_mtp_add.comp
 	$(GLSLC) --target-env=vulkan1.3 -O -o $@ $<
 
-vulkan/bcq_moe_gate_up.spv: vulkan/bcq_moe_gate_up.comp
-	$(GLSLC) --target-env=vulkan1.3 -O -o $@ $<
+vulkan/bcq_moe_gate_up.spv: vulkan/bcq_moe_gate_up_pair.comp
+	$(GLSLC_OPT) --target-env=vulkan1.3 -O -o $@ $<
 
 vulkan/bcq_moe_down.spv: vulkan/bcq_moe_down.comp
 	$(GLSLC) --target-env=vulkan1.3 -O -o $@ $<
 
-vulkan/bcq_moe_down_tail.spv: vulkan/bcq_moe_down.comp
-	$(GLSLC) --target-env=vulkan1.3 -O -DWITH_TAIL -o $@ $<
+vulkan/bcq_moe_down_tail.spv: vulkan/bcq_moe_down_pair.comp
+	$(GLSLC_OPT) --target-env=vulkan1.3 -O -DWITH_TAIL -o $@ $<
+
+vulkan/bcq_moe_gate_up_mf.spv: vulkan/bcq_moe_gate_up_pair.comp
+	$(GLSLC_OPT) --target-env=vulkan1.3 -O -DMFAST -o $@ $<
+
+vulkan/bcq_moe_down_tail_mf.spv: vulkan/bcq_moe_down_pair.comp
+	$(GLSLC_OPT) --target-env=vulkan1.3 -O -DWITH_TAIL -DMFAST -o $@ $<
 
 vulkan/bcq_moe_tiles.spv: vulkan/bcq_moe_tiles.comp
 	$(GLSLC) --target-env=vulkan1.3 -O -o $@ $<
 
-vulkan/bcq_moe_gate_up_grp.spv: vulkan/bcq_moe_gate_up_grp.comp
+vulkan/bcq_moe_gate_up_grp.spv: vulkan/bcq_moe_gate_up_grp_pitch33.comp
 	$(GLSLC) --target-env=vulkan1.3 -O -o $@ $<
 
-vulkan/bcq_moe_down_grp.spv: vulkan/bcq_moe_down_grp.comp
+# PF2K: register-resident MoE gate_up (P36_PF2K=m), bit-identical to bcq_moe_gate_up_grp
+vulkan/bcq_moe_gate_up_rr.spv: vulkan/bcq_moe_gate_up_rr.comp
+	$(GLSLC) --target-env=vulkan1.3 -O -o $@ $<
+vulkan/bcq_moe_gate_up_g128.spv: vulkan/bcq_moe_gate_up_g128.comp
+	$(GLSLC) --target-env=vulkan1.3 -O -o $@ $<
+vulkan/bcq_pf_f32_to_f16.spv: vulkan/bcq_pf_f32_to_f16.comp
+	$(GLSLC) --target-env=vulkan1.3 -O -o $@ $<
+vulkan/bcq_pf_q8r_mm_x16.spv: vulkan/bcq_pf_q8r_mm_x16.comp
+	$(GLSLC) --target-env=vulkan1.3 -O -o $@ $<
+vulkan/bcq_pf_mm16_q6r.spv: vulkan/bcq_pf_mm16_q6r.comp
+	glslc --target-env=vulkan1.3 -O -DCODEC=7 -DSWAPMAP -o $@ $<
+
+vulkan/bcq_moe_gate_up_grp_pitch33.spv: vulkan/bcq_moe_gate_up_grp_pitch33.comp
+	$(GLSLC) --target-env=vulkan1.3 -O -o $@ $<
+
+vulkan/bcq_moe_down_grp.spv: vulkan/bcq_moe_down_grp_pitch33.comp
+	$(GLSLC) --target-env=vulkan1.3 -O -o $@ $<
+
+vulkan/bcq_moe_down_grp_pitch33.spv: vulkan/bcq_moe_down_grp_pitch33.comp
 	$(GLSLC) --target-env=vulkan1.3 -O -o $@ $<
 
 vulkan/bcq_moe_reduce.spv: vulkan/bcq_moe_reduce.comp
@@ -819,6 +925,9 @@ vulkan/top2.spv: vulkan/top2.comp
 	$(GLSLC) -O --target-env=vulkan1.1 -o $@ $<
 
 vulkan/argmax_rows.spv: vulkan/argmax_rows.comp
+	$(GLSLC) -O --target-env=vulkan1.1 -o $@ $<
+
+vulkan/argmax_rows_vals.spv: vulkan/argmax_rows_vals.comp
 	$(GLSLC) -O --target-env=vulkan1.1 -o $@ $<
 
 vulkan/logits_penalize_rows.spv: vulkan/logits_penalize_rows.comp
@@ -1168,8 +1277,24 @@ vulkan/delta_net_cols_f16.spv: vulkan/delta_net_cols.comp
 vulkan/delta_net_decode_reg.spv: vulkan/delta_net_decode_reg.comp
 	$(GLSLC) -O --target-env=vulkan1.1 -DP36_COLS=32 -o $@ $<
 
-vulkan/delta_net_decode_reg_f16.spv: vulkan/delta_net_decode_reg.comp
-	$(GLSLC) -O --target-env=vulkan1.1 -DP36_STATE_F16=1 -DP36_COLS=32 -o $@ $<
+vulkan/delta_net_decode_reg_f16.spv: vulkan/delta_net_decode_reg_bias2.comp
+	$(GLSLC_OPT) -O --target-env=vulkan1.1 -DP36_STATE_F16=1 -DP36_COLS=32 -o $@ $<
+
+# PF2K: delta-net prefill scan, CPT columns per thread (P36_PF2K=d)
+vulkan/delta_net_prefill_c4w8.spv: vulkan/delta_net_prefill_c4.comp
+	$(GLSLC_OPT) -O --target-env=vulkan1.1 -DCPT=4 -DWCOLS=8 -o $@ $<
+vulkan/delta_net_prefill_c2w8.spv: vulkan/delta_net_prefill_c4.comp
+	$(GLSLC_OPT) -O --target-env=vulkan1.1 -DCPT=2 -DWCOLS=8 -o $@ $<
+vulkan/delta_net_prefill_c4w4.spv: vulkan/delta_net_prefill_c4.comp
+	$(GLSLC_OPT) -O --target-env=vulkan1.1 -DCPT=4 -DWCOLS=4 -o $@ $<
+vulkan/delta_net_prefill_c8w4.spv: vulkan/delta_net_prefill_c4.comp
+	$(GLSLC_OPT) -O --target-env=vulkan1.1 -DCPT=8 -DWCOLS=4 -o $@ $<
+vulkan/delta_net_prefill_c2w8pf.spv: vulkan/delta_net_prefill_c4.comp
+	$(GLSLC_OPT) -O --target-env=vulkan1.1 -DCPT=2 -DWCOLS=8 -DPF -o $@ $<
+vulkan/delta_net_prefill_c1w8pf.spv: vulkan/delta_net_prefill_c4.comp
+	$(GLSLC_OPT) -O --target-env=vulkan1.1 -DCPT=1 -DWCOLS=8 -DPF -o $@ $<
+vulkan/delta_net_prefill_c1w32pf.spv: vulkan/delta_net_prefill_c4.comp
+	$(GLSLC_OPT) -O --target-env=vulkan1.1 -DCPT=1 -DWCOLS=32 -DPF -o $@ $<
 
 vulkan/clover_bd_gdn_f16.spv: vulkan/clover_bd_gdn.comp
 	$(GLSLC) -O --target-env=vulkan1.1 -DP36_STATE_F16=1 -o $@ $<

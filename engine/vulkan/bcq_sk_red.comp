@@ -1,0 +1,37 @@
+#version 460
+/* Fixed-order sum of split-K partials: Y[m][perm(row)] (+)= sum_s P[s][m][row].
+ * Push: N, M, S, flags (bit0 accumulate). grid = ceil(N*M / 256). -DHC_LO: hc_down_lo epilogue. */
+#extension GL_EXT_control_flow_attributes : require
+layout(local_size_x = 256) in;
+layout(std430, binding = 0) readonly restrict buffer P { float p[]; };
+layout(std430, binding = 1) buffer Y { float y[]; };
+#ifdef OUT_PERM
+layout(std430, binding = 2) readonly buffer Perm { uint perm[]; };
+#endif
+#ifdef HC_LO
+/* hc_down_lo epilogue (rows 0..255 -> lo = silu(0.25 a), rows 256..259 -> inj = 0.25 a), as bcq_q8r_1row HC_LO */
+layout(std430, binding = 2) writeonly buffer Inj { float inj[]; };
+#endif
+layout(push_constant) uniform PC { uint N, M, S, flags; } pc;
+
+void main() {
+    const uint i = gl_GlobalInvocationID.x;
+    const uint MN = pc.M * pc.N;
+    if (i >= MN) return;
+    float s = 0.0;
+    for (uint k = 0u; k < pc.S; k++) s += p[k * MN + i];
+#ifdef HC_LO
+    const uint m = i / pc.N, row = i - m * pc.N;
+    const float v = s * 0.25;
+    if (row < 256u) y[m * 256u + row] = v / (1.0 + exp(-v));
+    else inj[m * 4u + (row - 256u)] = v;
+    return;
+#endif
+#ifdef OUT_PERM
+    const uint m = i / pc.N, row = i - m * pc.N;
+    const uint idx = m * pc.N + perm[row];
+#else
+    const uint idx = i;
+#endif
+    if ((pc.flags & 1u) != 0u) y[idx] += s; else y[idx] = s;
+}

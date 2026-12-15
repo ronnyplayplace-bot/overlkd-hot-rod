@@ -1,0 +1,198 @@
+#version 460
+/* PF2K: expert-grouped MoE gate_up + SwiGLU prefill GEMM, weights in registers.
+ * Same buffers, push constants, tiles and arithmetic as bcq_moe_gate_up_grp_pitch33.comp (production):
+ * every output is the same f16 FMA chain in the same K order (block order (tg, q) of the production
+ * staging, pairs ascending inside a block, acc = fma(w_even, x_even, fma(w_odd, x_odd, acc))), the same
+ * dequant (codebook shuffle * f16 scale) and the same SwiGLU epilogue -> bit-identical activations.
+ * Different work split: the production kernel stages a 128-row x 32-K weight tile and a 64-token X tile
+ * in LDS per 32-K step (2 barriers) and each thread re-reads both from LDS (32 + 32 LDS loads per 128
+ * packed FMAs at <= 16 tokens).  Here each thread dequantizes its own 2 gate + 2 up rows straight into
+ * registers and reads the tile's X once per K pair as a broadcast f16vec4 (2 tokens x 2 K) from LDS;
+ * X is staged per 256-K group (2 barriers per 256 K).  Tiles with more than 16 tokens run in passes of 16.
+ * Dispatch: local_size_x = 64, grid = (ceil(I / 128), max_tiles, 1).  Must run with subgroup size 32. */
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_control_flow_attributes : require
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, binding = 0) readonly buffer W4   { uvec4 w4[]; };
+layout(std430, binding = 0) readonly buffer W1   { uint  w1[]; };
+layout(std430, binding = 1) readonly restrict buffer ET   { uint  et[]; };
+layout(std430, binding = 2) readonly restrict buffer SP   { uint  sorted_pairs[]; };
+layout(std430, binding = 3) readonly restrict buffer TM   { uvec4 tile_meta[]; };
+layout(std430, binding = 4) readonly restrict buffer THDR { uint  tile_hdr[]; };
+layout(std430, binding = 5) readonly restrict buffer X2   { uvec2 x2[]; };
+layout(std430, binding = 6) writeonly restrict buffer ACT { float act[]; };
+layout(std430, binding = 7) readonly restrict buffer CB   { uint  cb[]; };
+
+layout(push_constant) uniform PC {
+    uint M, K, I, top_k;
+} pc;
+
+const uint TPP = 8u;               /* token pairs per pass (16 tokens) */
+const uint RPW = 128u;             /* gate rows per workgroup (2 per thread) */
+/* X panel of one tg: up to 8 blocks x 16 K-pairs x 8 token pairs, f16vec4 = (x_t0[ke], x_t1[ke], x_t0[ko], x_t1[ko]) */
+shared f16vec4 sx[8u * 16u * TPP];
+shared uint sh_tok[64];
+shared uint sh_slot[64];
+
+f16vec2 read_scale_f16(uint base_sc, uint row, uint g, uint ng) {
+    const uint si = row * ng + g;
+    const f16vec2 sp = unpackFloat2x16(w1[base_sc + (si >> 1u)]);
+    return f16vec2((si & 1u) == 0u ? sp.x : sp.y);
+}
+
+uint comp4(uvec4 v, uint i) { return i == 0u ? v.x : (i == 1u ? v.y : (i == 2u ? v.z : v.w)); }
+
+void main(void) {
+    const uint tile_id = gl_WorkGroupID.y;
+    if (tile_id >= tile_hdr[0]) return;
+    const uint lid = gl_LocalInvocationID.x;
+    const uint row0 = gl_WorkGroupID.x * RPW;
+    if (row0 >= pc.I) return;
+
+    const uvec4 tm = tile_meta[tile_id];
+    const uint exp_id = tm.x;
+    const uint p0 = tm.y;
+    const uint cnt = tm.z; /* 1..64 */
+    {
+        const uint pv = (lid < cnt) ? sorted_pairs[p0 + lid] : 0u;
+        sh_tok[lid] = pv >> 4u;
+        sh_slot[lid] = pv & 15u;
+    }
+    barrier();
+
+    const uint et_off = exp_id * 8u;
+    const uint cid    = et[et_off + 0u];
+    const uint base_w = et[et_off + 1u];
+    const uint hi_w   = et[et_off + 2u];
+    const uint sc_w   = et[et_off + 3u];
+    const uint base_sc = base_w + sc_w;
+    const uint ng = pc.K >> 7u;
+    const uint xstride = pc.K >> 2u;   /* uvec2 per token */
+    const bool nf4 = (cid == 6u);
+    const bool pv25 = (cid == 3u);
+    const uint sglane = gl_SubgroupInvocationID;
+    const uint cbreg = nf4 ? cb[sglane & 15u] : cb[pv25 ? (64u + sglane) : (32u + (sglane & 15u))];
+    const uint nl = nf4 ? (pc.K >> 5u) : (pc.K >> 6u);   /* uvec4 per row */
+    const uint n_tg = nl >> 2u;
+    const uint NB = nf4 ? 4u : 8u;                       /* 32-K blocks per tg */
+
+    /* my rows: gate g0, g0+1 and up g0+I, g0+1+I */
+    const uint g0 = row0 + lid * 2u;
+    const bool rok = g0 < pc.I;          /* I is a multiple of 2 */
+    const uint rs = rok ? g0 : 0u;
+    uint rows[4];
+    rows[0] = rs; rows[1] = rs + 1u; rows[2] = rs + pc.I; rows[3] = rs + 1u + pc.I;
+
+    /* X staging role: token pair sp = lid & 7, part = lid >> 3 (0..7) */
+    const uint sp = lid & 7u;
+    const uint part = lid >> 3u;
+
+    for (uint pbase = 0u; pbase < cnt; pbase += 2u * TPP) {
+        const uint npairs = min(TPP, (cnt - pbase + 1u) >> 1u);   /* uniform */
+        f16vec2 acc[4][TPP];
+        [[unroll]] for (uint r = 0u; r < 4u; r++)
+            [[unroll]] for (uint p = 0u; p < TPP; p++) acc[r][p] = f16vec2(0.0hf);
+
+        const uint ta = pbase + 2u * sp, tb = ta + 1u;
+        const bool oka = ta < cnt, okb = tb < cnt;
+        const uint xa = (oka ? sh_tok[ta] : 0u) * xstride;
+        const uint xb = (okb ? sh_tok[tb] : 0u) * xstride;
+
+        for (uint tg = 0u; tg < n_tg; tg++) {
+            /* ---- stage X of this tg: NB blocks x 32 K for 16 tokens ---- */
+            {
+                uint q, koff, nh;   /* block, half-offset inside the block, uvec2 count */
+                uint kbase;
+                if (nf4) {
+                    q = part >> 1u; koff = (part & 1u) * 16u; nh = 4u;
+                    const uint t = tg >> 3u, jg = tg & 7u;
+                    kbase = t * 1024u + jg * 32u + q * 256u;
+                } else {
+                    q = part; koff = 0u; nh = 8u;
+                    kbase = tg * 32u + q * 256u;
+                }
+                [[unroll]] for (uint u = 0u; u < 8u; u++) {
+                    if (u < nh) {
+                        const uint k = kbase + koff + u * 4u;     /* 4 halves per uvec2 */
+                        const uvec2 va = oka ? x2[xa + (k >> 2u)] : uvec2(0u);
+                        const uvec2 vb = okb ? x2[xb + (k >> 2u)] : uvec2(0u);
+                        const f16vec2 a0 = unpackFloat2x16(va.x), a1 = unpackFloat2x16(va.y);
+                        const f16vec2 b0 = unpackFloat2x16(vb.x), b1 = unpackFloat2x16(vb.y);
+                        const uint jj = (koff + u * 4u) >> 1u;    /* K pair inside the block */
+                        sx[((q * 16u) + jj) * TPP + sp]      = f16vec4(a0.x, b0.x, a0.y, b0.y);
+                        sx[((q * 16u) + jj + 1u) * TPP + sp] = f16vec4(a1.x, b1.x, a1.y, b1.y);
+                    }
+                }
+            }
+            barrier();
+
+            /* ---- weights of this tg for my 4 rows ---- */
+            uvec4 wv[4][4];
+            uint hv[4][4];
+            f16vec2 d16[4][4];
+            [[unroll]] for (uint r = 0u; r < 4u; r++) {
+                [[unroll]] for (uint li = 0u; li < 4u; li++) {
+                    wv[r][li] = w4[(base_w >> 2u) + rows[r] * nl + li + 4u * tg];
+                    hv[r][li] = pv25 ? w1[base_w + hi_w + rows[r] * nl + li + 4u * tg] : 0u;
+                    const uint lig = (tg << 2u) + li;
+                    d16[r][li] = rok ? read_scale_f16(base_sc, rows[r], nf4 ? tg : (lig >> 1u), ng) : f16vec2(0.0hf);
+                }
+            }
+
+            /* ---- compute: blocks q in production order, K pairs ascending ---- */
+            for (uint q = 0u; q < NB; q++) {
+                [[unroll]] for (uint li = 0u; li < 4u; li++) {
+                    [[unroll]] for (uint s = 0u; s < 4u; s++) {
+                        f16vec2 w[4];
+                        [[unroll]] for (uint r = 0u; r < 4u; r++) {
+                            if (nf4) {
+                                const uint word = comp4(wv[r][li], q);
+                                w[r] = f16vec2(unpackFloat2x16(subgroupShuffle(cbreg, (word >> (4u * s)) & 15u)).x,
+                                               unpackFloat2x16(subgroupShuffle(cbreg, (word >> (16u + 4u * s)) & 15u)).x) * d16[r][li];
+                            } else {
+                                const uint word = comp4(wv[r][li], q >> 1u);
+                                const uint ws = ((q & 1u) != 0u) ? (word >> 16u) : word;
+                                uint idx = (ws >> (4u * s)) & 15u;
+                                if (pv25) idx |= ((hv[r][li] >> ((q << 2u) + s)) & 1u) << 4u;
+                                w[r] = unpackFloat2x16(subgroupShuffle(cbreg, idx)) * d16[r][li];
+                            }
+                        }
+                        const uint jj = li * 4u + s;
+                        const uint xi = (q * 16u + jj) * TPP;
+                        [[unroll]] for (uint p = 0u; p < TPP; p++) {
+                            if (p < npairs) {
+                                const f16vec4 x = sx[xi + p];
+                                [[unroll]] for (uint r = 0u; r < 4u; r++)
+                                    acc[r][p] = fma(f16vec2(w[r].x), x.xy, fma(f16vec2(w[r].y), x.zw, acc[r][p]));
+                            }
+                        }
+                    }
+                }
+            }
+            barrier();
+        }
+
+        /* ---- SwiGLU epilogue (production formula) ---- */
+        if (rok) {
+            [[unroll]] for (uint p = 0u; p < TPP; p++) {
+                if (p < npairs) {
+                    [[unroll]] for (uint h = 0u; h < 2u; h++) {
+                        const uint t = pbase + 2u * p + h;
+                        if (t < cnt) {
+                            [[unroll]] for (uint i = 0u; i < 2u; i++) {
+                                const float g = float(h == 0u ? acc[i][p].x : acc[i][p].y);
+                                const float u = float(h == 0u ? acc[2u + i][p].x : acc[2u + i][p].y);
+                                act[(sh_tok[t] * pc.top_k + sh_slot[t]) * pc.I + g0 + i] = (g / (1.0 + exp(-g))) * u;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

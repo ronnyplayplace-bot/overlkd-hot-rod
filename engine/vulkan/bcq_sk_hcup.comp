@@ -1,0 +1,20 @@
+#version 460
+/* hc_up_mean epilogue after the split-K gate GEMM (gates g[M][8192] = W_up . lo):
+ *   out[m][i] = 0.25 * sum_{s<4} xn[m][s*2048+i] * sigmoid(g[m][s*2048+i]),  i < 2048.
+ * Same formula and summation order as bcq_hc_up_mean.comp. Push: M. grid = ceil(M*2048/256). */
+layout(local_size_x = 256) in;
+layout(std430, binding = 0) readonly restrict buffer G { float g[]; };
+layout(std430, binding = 1) readonly restrict buffer Xn { float xn[]; };
+layout(std430, binding = 2) writeonly buffer Out { float y[]; };
+layout(push_constant) uniform PC { uint M, _p0, _p1, _p2; } pc;
+void main() {
+    const uint id = gl_GlobalInvocationID.x;
+    if (id >= pc.M * 2048u) return;
+    const uint m = id >> 11u, i = id & 2047u;
+    float acc = 0.0;
+    for (uint s = 0u; s < 4u; s++) {
+        const uint o = m * 8192u + s * 2048u + i;
+        acc += xn[o] * (1.0 / (1.0 + exp(-g[o])));
+    }
+    y[m * 2048u + i] = acc * 0.25;
+}

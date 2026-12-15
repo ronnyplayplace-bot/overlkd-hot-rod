@@ -1,0 +1,88 @@
+#version 460
+/* BCQ FlashHead top-32, drop-in for bcq_fh_topk.comp (same bindings, same push
+ * constant, same output): reduces n_parts uvec4(v1, id1, v2, id2) entries to
+ * outp.ids[32]/outp.vals[32], sorted descending by logit, ties to the smaller
+ * id, unused slots id = -1 / val = -inf.
+ *
+ * The old kernel kept a 32-entry list per thread in registers (dynamic
+ * indexing -> scratch) on 64 threads; one draft step paid for it on every
+ * sampled MTP draft.  This one packs every candidate into a 64-bit key
+ * (order-preserving float bits, inverted id) and bitonic-sorts up to 4096 keys
+ * in shared memory with 1024 threads.  Callers use it only when
+ * 2 * n_parts <= 4096 (default FlashHead top_p 32 -> 3904 candidates). */
+#extension GL_EXT_control_flow_attributes : require
+
+layout(local_size_x = 1024) in;
+
+const int K = 32;
+const uint CAP = 4096u;
+
+layout(std430, binding = 0) readonly buffer Part { uvec4 part[]; };
+layout(std430, binding = 1) writeonly buffer Out {
+    int   ids[K];
+    float vals[K];
+} outp;
+
+layout(push_constant) uniform PC {
+    uint n_parts;
+} pc;
+
+shared uvec2 key[CAP];
+
+uvec2 make_key(uint vbits, uint id) {
+    if (id == 0xFFFFFFFFu || id >= 0x80000000u) return uvec2(0u, 0u);
+    if (vbits == 0x80000000u) vbits = 0u;            /* -0 == +0, as in the old compare */
+    const uint hi = (vbits & 0x80000000u) != 0u ? ~vbits : (vbits | 0x80000000u);
+    return uvec2(hi, ~id);
+}
+
+bool key_less(uvec2 a, uvec2 b) {
+    return a.x < b.x || (a.x == b.x && a.y < b.y);
+}
+
+void main() {
+    const uint tid = gl_LocalInvocationID.x;
+    const uint n = min(2u * pc.n_parts, CAP);
+    uint N = 64u;
+    while (N < n) N <<= 1u;
+
+    for (uint i = tid; i < N; i += 1024u) {
+        uvec2 kv = uvec2(0u, 0u);
+        if (i < n) {
+            const uvec4 p = part[i >> 1u];
+            kv = (i & 1u) == 0u ? make_key(p.x, p.y) : make_key(p.z, p.w);
+        }
+        key[i] = kv;
+    }
+    barrier();
+
+    for (uint k = 2u; k <= N; k <<= 1u) {
+        for (uint j = k >> 1u; j > 0u; j >>= 1u) {
+            for (uint i = tid; i < N; i += 1024u) {
+                const uint l = i ^ j;
+                if (l > i) {
+                    const uvec2 a = key[i];
+                    const uvec2 b = key[l];
+                    const bool desc = (i & k) == 0u;
+                    if (desc ? key_less(a, b) : key_less(b, a)) {
+                        key[i] = b;
+                        key[l] = a;
+                    }
+                }
+            }
+            barrier();
+        }
+    }
+
+    if (tid < uint(K)) {
+        const uvec2 kv = key[tid];
+        if (kv.x == 0u && kv.y == 0u) {
+            outp.ids[tid] = -1;
+            outp.vals[tid] = uintBitsToFloat(0xff800000u);
+        } else {
+            const uint vbits = (kv.x & 0x80000000u) != 0u ? (kv.x & 0x7FFFFFFFu) : ~kv.x;
+            outp.ids[tid] = int(~kv.y);
+            outp.vals[tid] = uintBitsToFloat(vbits);
+        }
+    }
+}
