@@ -882,6 +882,8 @@ int p36_gpu_top2_tensor(
  * small int readback instead of `rows` full-vocabulary host reads, each of
  * which drains the queue.  Unsupported backends return zero so callers keep
  * their per-row readback path. */
+int p36_gpu_spec_verify_tops_vals(p36_gpu_tensor *out_ids, const p36_gpu_tensor *logits,
+                                  uint32_t rows, uint32_t count);
 int p36_gpu_spec_verify_tops(
         p36_gpu_tensor       *last_logits,
         p36_gpu_tensor       *out_ids,

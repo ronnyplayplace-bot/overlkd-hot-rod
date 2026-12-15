@@ -862,6 +862,19 @@ struct p36_session {
     bool spec_tail_tops_raw;    /* true iff rt->spec_tops holds raw unpenalized top-2 */
     uint32_t spec_tail_start;   /* position of the first verified token */
     int spec_tail_commit;       /* verified tokens committed after it */
+    /* HR_COPYRUN state: adaptive window width, and the tail of the last copy run
+     * (pre-window snapshot still on the device until the next forward). */
+    int copyrun_w;
+    bool copyrun_tail_valid;
+    uint32_t copyrun_tail_start;
+    int copyrun_tail_commit;
+    uint32_t copyrun_cool_until;  /* no copy run before this position (after a miss) */
+    int copyrun_streak_need;      /* current streak requirement (grows after short misses) */
+    /* HR_COPYRUN escape proposer: detokenized text of the checkpoint (incremental cache) */
+    char *copyrun_text;
+    size_t copyrun_text_len, copyrun_text_cap;
+    int *copyrun_text_ids;
+    int copyrun_text_n, copyrun_text_ids_cap;
     bool spec_bonus_valid;
     int spec_bonus_token;
     float spec_bonus_temp;

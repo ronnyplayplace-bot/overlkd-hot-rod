@@ -336,6 +336,30 @@ int p36_gpu_delta_net_decode_tensor(p36_gpu_tensor *state,
         uint32_t n_tok;
     } push = { n_heads, state_dim, n_tok };
     const p36_gpu_tensor *bindings[6] = { state, q, k, v, gb, out };
+    /* PF2K 'd': CPT columns per thread, optional software-pipelined loads (bit-identical to
+     * delta_net_decode_reg_f16 for n_tok > 4).  P36_PF2K_DELTA selects the variant (microbench mb3). */
+    if (!p36_gpu_quality && state_f16 && state_dim == 128u && n_tok >= 16u && p36_pf2k_on('d')) {
+        static const char *names[] = { "c2w8", "c2w8pf", "c4w8", "c4w4", "c8w4", "c1w8pf", "c1w32pf" };
+        static const uint32_t cols_per_wg[] = { 16u, 16u, 32u, 16u, 32u, 8u, 32u };   /* default c2w8 (mb: -8 %) */
+        enum { NV = sizeof(cols_per_wg) / sizeof(cols_per_wg[0]) };
+        static p36_vk_kernel pk[NV];
+        static char paths[NV][48];
+        static int var = -1;
+        if (var < 0) {
+            const char *e = getenv("P36_PF2K_DELTA");
+            var = 0;
+            for (int i = 0; i < NV; i++) {
+                if (e && !strcmp(e, names[i])) var = i;
+                snprintf(paths[i], sizeof(paths[i]), "vulkan/delta_net_prefill_%s.spv", names[i]);
+                pk[i] = P36_VK_KERNEL(paths[i], 6, 12, (1u << 0) | (1u << 5));
+            }
+        }
+        pthread_mutex_lock(&p36_vk_mu);
+        int ok = p36_vk_run_unlocked("delta_net_prefill", &pk[var], bindings, &push, sizeof(push),
+                                     n_heads, state_dim / cols_per_wg[var], 1);
+        pthread_mutex_unlock(&p36_vk_mu);
+        return ok;
+    }
     p36_vk_kernel *kernel = &p36_vk.delta_net;
     const char *name = "delta_net";
     uint32_t groups_y = 1;

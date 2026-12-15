@@ -771,6 +771,39 @@ int p36_gpu_spec_verify_tops(p36_gpu_tensor *last_logits, p36_gpu_tensor *out_id
     return 1;
 }
 
+/* HR_COPYRUN: like p36_gpu_spec_verify_tops, but out_ids gets four words per
+ * row (top-1 id, top-2 id, float bits of both logits). */
+int p36_gpu_spec_verify_tops_vals(p36_gpu_tensor *out_ids, const p36_gpu_tensor *logits,
+                                  uint32_t rows, uint32_t count) {
+    const uint64_t row_bytes = (uint64_t)count * sizeof(float);
+    if (rows == 0u || count == 0u) return 0;
+    if (!p36_gpu_tensor_range_ok(logits, 0, (uint64_t)rows * row_bytes) ||
+        !p36_gpu_tensor_range_ok(out_ids, 0, (uint64_t)rows * 4u * sizeof(int32_t))) return 0;
+    const uint32_t groups = count < 32768u ? (count + 255u) / 256u : 128u;
+    const uint64_t part_bytes = (uint64_t)groups * rows * 16u;
+    if (groups == 0u || groups > 256u) return 0;
+    pthread_mutex_lock(&p36_vk_mu);
+    if (!p36_vk.argmax_rows_part || p36_vk.argmax_rows_part_bytes < part_bytes) {
+        p36_vk_tensor_release_unlocked(p36_vk.argmax_rows_part);
+        p36_vk.argmax_rows_part = p36_vk_tensor_alloc_scratch_unlocked(part_bytes);
+        p36_vk.argmax_rows_part_bytes = p36_vk.argmax_rows_part ? part_bytes : 0;
+    }
+    int ok = 0;
+    if (p36_vk.argmax_rows_part) {
+        const p36_gpu_tensor *bindings[3] = { logits, p36_vk.argmax_rows_part, out_ids };
+        struct { uint32_t count; uint32_t groups; uint32_t pass; } push = { count, groups, 0u };
+        ok = p36_vk_run_unlocked("argmax_rows_part", &p36_vk.argmax_rows_vals,
+                                 bindings, &push, sizeof(push), groups, rows, 1);
+        if (ok) {
+            push.pass = 1u;
+            ok = p36_vk_run_unlocked("argmax_rows_vals", &p36_vk.argmax_rows_vals,
+                                     bindings, &push, sizeof(push), 1, rows, 1);
+        }
+    }
+    pthread_mutex_unlock(&p36_vk_mu);
+    return ok;
+}
+
 int p36_gpu_logits_penalize_upload(const p36_gpu_penalty_entry *entries,
                                    uint32_t n_entries) {
     if (n_entries == 0u) return 1;

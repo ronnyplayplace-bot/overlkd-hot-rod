@@ -461,8 +461,13 @@ static bool p36_forward_ffn_vulkan_model(p36_vulkan_runtime *rt,
                                           rt->ffn_shared_out, rt->ffn_scalar,
                                           il, P36_N_EXPERT_USED, n_tok) != 0;
         }
-        return p36_gpu_bcq_moe_tensor(out, inp, rt->ffn_selected, rt->ffn_weights,
-                                      NULL, NULL, il, P36_N_EXPERT_USED, n_tok) != 0 &&
+        extern int p36_gpu_bcq_moe_tensor_fit(p36_gpu_tensor *out, const p36_gpu_tensor *x,
+                           const p36_gpu_tensor *topk_ids, const p36_gpu_tensor *topk_wts,
+                           const p36_gpu_tensor *shared_out, const p36_gpu_tensor *shared_scalar,
+                           uint32_t layer, uint32_t top_k, uint32_t M, const p36_gpu_tensor *loan);
+        return p36_gpu_bcq_moe_tensor_fit(out, inp, rt->ffn_selected, rt->ffn_weights,
+                                      NULL, NULL, il, P36_N_EXPERT_USED, n_tok,
+            rt->q4_seq && p36_gpu_tensor_bytes(rt->q4_seq)==(uint64_t)rt->prefill_cap*16384u*4u && g_p36_shape.variant==P36_VARIANT_QWEN4EXP ? rt->q4_seq : NULL) != 0 &&
                p36_gpu_ffn_tail_tensor(out, rt->ffn_shared_out, rt->ffn_scalar,
                                        P36_N_EMBD, n_tok) != 0;
     }
@@ -1701,6 +1706,7 @@ static bool p36_forward_tokens_vulkan_into(p36_session *s,
     p36_vulkan_runtime *rt;
     if (!s || !s->runtime || !tokens || n_tok == 0) return false;
     s->spec_tail_valid = false;   /* any forward invalidates the rollback snapshot */
+    s->copyrun_tail_valid = false;
     s->logits_stale = false;
     e = s->engine;
     rt = (p36_vulkan_runtime *)s->runtime;

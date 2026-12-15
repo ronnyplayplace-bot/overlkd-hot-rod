@@ -59,6 +59,30 @@ static int p36_vk_run_unlocked(
         uint32_t                    groups_y,
         uint32_t                    groups_z) {
     if (p36_vk_device_lost) { p36_vk_prof_next_bytes = 0; return 0; }
+    /* P36_VK_PROF_SHAPE=<substr> (with P36_VK_PROF_KERNEL): kernels whose path
+     * contains <substr> are profiled per grid ("path gX×Y×Z"), so one shader
+     * used for several matrix shapes shows each shape on its own row.
+     * Diagnostic only: changes no dispatch. */
+    const char *prof_path = kernel->path;
+    if (p36_vk.prof_kernel) {
+        static const char *shape_sel;
+        static int shape_init;
+        if (!shape_init) { shape_sel = getenv("P36_VK_PROF_SHAPE"); shape_init = 1; }
+        if (shape_sel && shape_sel[0] && kernel->path && strstr(kernel->path, shape_sel)) {
+            static char pool[192][112];
+            static uint32_t pool_n;
+            char tag[112];
+            if (push && push_bytes >= 16u && (strstr(kernel->path, "_mm") || strstr(kernel->path, "sk_")))
+                snprintf(tag, sizeof(tag), "%s N%uK%u g%ux%ux%u", kernel->path, ((const uint32_t *)push)[1],
+                         ((const uint32_t *)push)[2], groups_x, groups_y, groups_z);
+            else
+                snprintf(tag, sizeof(tag), "%s g%ux%ux%u", kernel->path, groups_x, groups_y, groups_z);
+            uint32_t i = 0;
+            for (; i < pool_n; i++) if (!strcmp(pool[i], tag)) break;
+            if (i == pool_n && pool_n < 192u) memcpy(pool[pool_n++], tag, sizeof(tag));
+            if (i < pool_n) prof_path = pool[i];
+        }
+    }
     uint64_t prof_bytes = p36_vk_prof_next_bytes;
     p36_vk_prof_next_bytes = 0;
     const char *prof_op = p36_vk_prof_op_name(op);
@@ -165,12 +189,12 @@ static int p36_vk_run_unlocked(
         if (p36_vk_prof_skip_left > 0) {
             p36_vk_prof_skip_left--;
             p36_vk_prof_group_close_locked();
-        } else if (p36_vk_prof_grp_path != kernel->path) {
+        } else if (p36_vk_prof_grp_path != prof_path) {
             p36_vk_prof_group_close_locked();
             if (p36_vk_prof_query_count + 2u <= P36_VK_PROF_QUERY_CAP) {
                 uint32_t q0 = p36_vk_prof_query_count;
                 p36_vk_prof_query_count += 2u;
-                p36_vk_prof_query_path[q0 / 2u] = kernel->path;
+                p36_vk_prof_query_path[q0 / 2u] = prof_path;
                 p36_vk_prof_query_op[q0 / 2u] = prof_op;
                 p36_vk_prof_query_groups[q0 / 2u] = 0;
                 p36_vk_prof_query_bytes[q0 / 2u] = 0;
@@ -181,7 +205,7 @@ static int p36_vk_run_unlocked(
                 vkCmdResetQueryPool(cmd, p36_vk.query_pool, q0, 2);
                 vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, p36_vk.query_pool, q0);
                 p36_vk_prof_grp_base = q0;
-                p36_vk_prof_grp_path = kernel->path;
+                p36_vk_prof_grp_path = prof_path;
             }
         }
         if (p36_vk_prof_grp_base != UINT32_MAX) {
@@ -283,6 +307,8 @@ int p36_gpu_init(void) {
     p36_vk.top2 = P36_VK_KERNEL("vulkan/top2.spv", 3, 12, (1u << 1) | (1u << 2));
     p36_vk.argmax_rows = P36_VK_KERNEL("vulkan/argmax_rows.spv", 3, 12,
                                        (1u << 1) | (1u << 2));
+    p36_vk.argmax_rows_vals = P36_VK_KERNEL("vulkan/argmax_rows_vals.spv", 3, 12,
+                                            (1u << 1) | (1u << 2));
     p36_vk.logits_penalize_rows = P36_VK_KERNEL("vulkan/logits_penalize_rows.spv", 3, 28,
                                                 (1u << 0) | (1u << 2));
     p36_vk.spec_logits_pack = P36_VK_KERNEL("vulkan/spec_logits_pack.spv", 3, 32,

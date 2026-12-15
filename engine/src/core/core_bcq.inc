@@ -1180,6 +1180,52 @@ static bool p36_bcq_engine_load(p36_engine *e, const p36_engine_options *opt) {
         free(mf.tensors);
         return false;
     }
+static const uint32_t hr_plan[40]={1583153152,0,0,0,0,0,1530462208,0,0,0,0,0,1786314752,0,0,0,0,0,0,1635778560,0,0,0,0,0,0,1536688128,0,0,0,0,0,0,1548091392,0,0,0,0,0,0};
+
+    const char *hr_opt = getenv("HR_BCQ_BANKS");
+    unsigned hr_count = 0;
+    if (hr_opt && strcmp(hr_opt, "0")) {
+        const char *fit_opt = getenv("P36_BCQ_FIT");
+        if ((strcmp(hr_opt,"12") && strcmp(hr_opt,"40")) ||
+            !fit_opt || strcmp(fit_opt, "1") || opt->quality ||
+            opt->mtp_draft_tokens != 5 || !p36_backend_uses_graph(opt->backend) ||
+            getenv("P36_VK_SKIP_BARRIERS") || getenv("P36_MTP_SPEC_DISABLE")) {
+            fprintf(stderr, "HR_BANK rejected configuration\n");
+            free(mf.tensors);
+            return false;
+        }
+        hr_count = (!strcmp(hr_opt,"12") ? 12u : 40u);
+        static const uint64_t expected[40] = {306970624,295370752,302448640,286326784,295174144,282329088,279445504,277676032,286523392,288882688,286326784,287178752,290258944,289865728,295108608,284753920,280428544,280297472,281739264,276496384,265158656,263520256,254279680,264830976,258539520,253886464,249692160,249495552,252575744,252379136,243662848,241762304,243859456,242876416,241762304,251002880,242876416,251199488,254935040,251658240};
+        uint64_t saved = 0;
+        for (unsigned i = 0; i < hr_count; ++i) {
+            if (mf.layers[i].blob_bytes != expected[i]) {
+                fprintf(stderr, "HR_BANK rejected layer %u size\n", i);
+                free(mf.tensors);
+                return false;
+            }
+            saved += expected[i];
+        }
+        for (unsigned i=0;i<hr_count;++i) saved -= hr_plan[i];
+        fprintf(stderr, "HR_COLD layers=%u group0=%llu planned_saved=%llu\n", hr_count,
+                (unsigned long long)hr_plan[0], (unsigned long long)saved);
+    }
+static const uint32_t hr_arena[40]={1776074752,0,0,0,0,0,1713324032,0,0,0,0,0,2010284032,0,0,0,0,0,0,1849688064,0,0,0,0,0,0,1750597632,0,0,0,0,0,0,1743486976,0,0,0,0,0,0};
+
+    /* Bank-free profiles: banks are all-or-nothing. HR_BCQ_BANKS=40 is the 128K
+     * loan profile (fixed KV required); no banks = every expert resident,
+     * KV owned by the runtime (bank-free profiles 32K/48K/64K). */
+    if (hr_count == 0) {
+        p36_hr_banked = false;
+        fprintf(stderr,"HR_RESIDENT all experts resident, no loan\n");
+    } else if (hr_count != 40 || !getenv("P36_BCQ_FIXED_KV") ||
+        strcmp(getenv("P36_BCQ_FIXED_KV"), "1")) {
+        free(mf.tensors);
+        return false;
+    } else {
+        p36_hr_banked = true;
+        fprintf(stderr,"HR_LOAN cut=%u drain=%u transition=%u extra=%u\n",
+                4096,0,0,23396352);
+    }
     /* Strict upfront codec validation for all dense tensors */
     for (uint32_t i = 0; i < mf.n_tensors; i++) {
         const bcq_tmeta *tm = &mf.tensors[i];
@@ -1543,9 +1589,10 @@ static bool p36_bcq_engine_load(p36_engine *e, const p36_engine_options *opt) {
                                (uint64_t)P36_N_VOCAB * sizeof(uint32_t);
         }
         for (uint32_t il = 0; il < P36_N_LAYER; il++) {
-            plan[n_plan++] = mf.layers[il].blob_bytes;
+            uint64_t hr_bytes = il < hr_count ? hr_arena[il] : mf.layers[il].blob_bytes;
+            if (hr_bytes) plan[n_plan++] = hr_bytes;
             plan[n_plan++] = 256u * 8u * 4u;
-            total_gpu_bytes += mf.layers[il].blob_bytes + 8192u;
+            total_gpu_bytes += hr_bytes + 8192u;
         }
         if (has_mtp_file) {
             for (uint32_t i = 0; i < mtp_st.n_entries; i++) {
@@ -1764,9 +1811,23 @@ static bool p36_bcq_engine_load(p36_engine *e, const p36_engine_options *opt) {
             }
             uint32_t gu_soff = lm->gu_rot ? bcq_find_signs_off(sign_tab, n_signs, lm->gu_signs_key, true) : 0u;
             uint32_t dn_soff = lm->dn_rot ? bcq_find_signs_off(sign_tab, n_signs, lm->dn_signs_key, true) : 0u;
-            int rok = p36_gpu_bcq_register_moe_layer(il, bptr, bbytes, eptr, P36_N_EXPERT * 8u,
+            int rok;
+            if (il < hr_count) {
+                extern int hr_bank_register(uint32_t, const uint8_t *, uint64_t,
+                    const uint8_t *, uint64_t, const uint32_t *, uint32_t, bool, uint32_t, bool);
+                rok = bbytes == lm->blob_bytes && P36_N_EMBD == 2048u && P36_N_FF_EXP == 512u &&
+                    P36_N_EXPERT == 256u && P36_N_EXPERT_USED == 8u &&
+                    hr_bank_register(il, est.map, est.file_size, bptr, bbytes, eptr,
+                                     gu_soff, lm->gu_rot, dn_soff, lm->dn_rot);
+                if (rok) {
+                    (void)madvise((void *)est.map, (size_t)est.file_size, MADV_DONTNEED);
+                    est.map = NULL;
+                } /* transfer only the mapping, not fd or metadata */
+            } else {
+                rok = p36_gpu_bcq_register_moe_layer(il, bptr, bbytes, eptr, P36_N_EXPERT * 8u,
                                                      P36_N_EMBD, P36_N_FF_EXP,
                                                      gu_soff, lm->gu_rot, dn_soff, lm->dn_rot);
+            }
             bcq_st_close(&est, true);
             if (!rok) {
                 fprintf(stderr, "p36: BCQ: GPU upload failed for layer %u experts\n", il);

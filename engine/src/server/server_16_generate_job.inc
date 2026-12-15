@@ -16,9 +16,54 @@ static int server_default_thinking_budget(int max_tokens) {
  * keeping the rest of the reasoning intact. */
 #define SERVER_THINK_LOOP_REPEAT_PENALTY 1.1f
 
+#ifndef P36_NO_GPU
+/* P36_SPEC_PROF=1 (with P36_VK_PROF_KERNEL=1): per-request decode kernel profile. */
+void p36_gpu_prof_reset(void);
+void p36_gpu_prof_report(const char *label);
+#endif
+
 static void generate_job(server *s, server_slot *slot, job *j) {
     char err[160];
     err[0] = '\0';
+#ifndef P36_NO_GPU
+    /* Prefill diagnostic: P36_SCORE_LAST=<n> turns completion requests with max_tokens 0 into teacher-forced
+     * scoring of its last n prompt positions (p36_session_score_tokens; with P36_SCORE_LOGITS the logit
+     * rows are appended to that file).  Answers {"score_nll_mean":..,"argmax":[..]}; no generation. */
+    {
+        const char *sl = getenv("P36_SCORE_LAST");
+        const int last = sl ? atoi(sl) : 0;
+        if (last > 0 && j->req.kind == REQ_COMPLETION && j->req.max_tokens == 0 && j->req.prompt.len > last + 1) {
+            const int first = j->req.prompt.len - last;
+            float *nll = malloc(sizeof(float) * (size_t)last);
+            int *am = malloc(sizeof(int) * (size_t)last);
+            const double t0s = now_sec();
+            pthread_mutex_lock(&s->inference_mu);
+            int rc = (nll && am) ? p36_session_score_tokens(slot->session, &j->req.prompt, first, nll, am, NULL,
+                                                            err, sizeof(err)) : 1;
+            pthread_mutex_unlock(&s->inference_mu);
+            if (rc != 0) {
+                http_error(j->fd, 500, err[0] ? err : "score failed");
+            } else {
+                buf b = {0};
+                double sum = 0.0;
+                for (int i = 0; i < last; i++) sum += nll[i];
+                char tmp[96];
+                snprintf(tmp, sizeof(tmp), "{\"prompt_tokens\":%d,\"score_ms\":%.1f,\"score_nll_mean\":%.6f,\"argmax\":[",
+                         j->req.prompt.len, (now_sec() - t0s) * 1000.0, sum / last);
+                buf_puts(&b, tmp);
+                for (int i = 0; i < last; i++) {
+                    snprintf(tmp, sizeof(tmp), "%s%d", i ? "," : "", am[i]);
+                    buf_puts(&b, tmp);
+                }
+                buf_puts(&b, "]}");
+                http_response(j->fd, 200, "application/json", b.ptr ? b.ptr : "{}");
+                free(b.ptr);
+            }
+            free(nll); free(am);
+            return;
+        }
+    }
+#endif
     bool continued_vision = request_continue_vision(s, slot, &j->req);
     slot_pending_clear(slot);
     if (continued_vision && request_exceeds_context(&j->req, p36_session_ctx(slot->session))) {
@@ -334,6 +379,10 @@ static void generate_job(server *s, server_slot *slot, job *j) {
     qwen_tool_decode_tracker_init(&qwen_tool_tracker);
 
     server_generation_enter(s);
+#ifndef P36_NO_GPU
+    const bool spec_prof = getenv("P36_SPEC_PROF") != NULL;
+    if (spec_prof) p36_gpu_prof_reset();
+#endif
     while (!g_stop_requested && completion < max_tokens &&
            p36_session_pos(slot->session) < p36_session_ctx(slot->session)) {
         if (server_client_gone(j->fd)) {
@@ -425,7 +474,15 @@ static void generate_job(server *s, server_slot *slot, job *j) {
             break;
         }
 
-        int toks[17];
+        int hr_span = max_tokens - completion;
+        if (effective_thinking_budget_hard &&
+            effective_thinking_budget > 0 && think_close_id >= 0 &&
+            p36_session_in_think(slot->session)) {
+            int room_to_close = effective_thinking_budget - thinking_tokens;
+            if (room_to_close <= 0) room_to_close = 1;
+            if (room_to_close < hr_span) hr_span = room_to_close;
+        }
+        int toks[P36_COPYRUN_MAX_W + 1];   /* MTP steps return <= 17, copy runs more */
         int ntok = 0;
         const int block_start = p36_session_pos(slot->session);
         /* Sampling, penalties and logit_bias are verified exactly inside the
@@ -447,7 +504,7 @@ static void generate_job(server *s, server_slot *slot, job *j) {
             };
             ntok = p36_session_eval_speculative(slot->session,
                                                 token,
-                                                max_tokens - completion,
+                                                hr_span,
                                                 p36_token_eos(s->engine),
                                                 &sp,
                                                 toks,
@@ -758,6 +815,9 @@ static void generate_job(server *s, server_slot *slot, job *j) {
         if (stop_decode) break;
     }
 
+#ifndef P36_NO_GPU
+    if (spec_prof) p36_gpu_prof_report("decode");
+#endif
     server_generation_leave(s);
     free(leak);
     j->req.reasoning_tokens = thinking_tokens;

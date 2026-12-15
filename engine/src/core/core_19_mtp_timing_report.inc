@@ -588,6 +588,55 @@ static bool p36_spec_target_row_cpu_fallback(p36_session *s,
     return ok;
 }
 
+/* P36_SPEC_COUPLING_PROBE: diagnostic only.  For a verify row with target
+ * distribution p and draft distribution q, log the acceptance probability of
+ * the maximal coupling used here (sum_x min(p,q)) next to a Monte-Carlo
+ * estimate for a Gumbel-max coupling (shared noise per token id).  Uses its
+ * own generator: the request RNG stream is not touched. */
+static double p36_probe_u01(uint64_t *x) {
+    *x ^= *x << 13; *x ^= *x >> 7; *x ^= *x << 17;
+    return ((double)(*x >> 11) + 0.5) * (1.0 / 9007199254740992.0);
+}
+
+static void p36_spec_coupling_probe(const p36_spec_dist *p, const p36_spec_dist *q,
+                                    int row, int draft_token) {
+    static int enabled = -1;
+    static uint64_t st = 0x2545f4914f6cdd1dull;
+    if (enabled < 0) enabled = getenv("P36_SPEC_COUPLING_PROBE") != NULL;
+    if (!enabled || !p || !q || p->n <= 0 || q->n <= 0) return;
+    double amax = 0.0;
+    for (int k = 0; k < p->n; k++) {
+        float qv = p36_spec_dist_lookup_sorted(q, p->ids[k]);
+        amax += p->probs[k] < qv ? p->probs[k] : qv;
+    }
+    enum { NS = 512 };
+    int agree = 0;
+    for (int t = 0; t < NS; t++) {
+        uint64_t seed = st;
+        (void)p36_probe_u01(&st);
+        /* noise must be a function of token id only within one sample */
+        double by = -1e300, bx = -1e300;
+        int y = -1, x = -1;
+        for (int k = 0; k < p->n; k++) {
+            if (!(p->probs[k] > 0.0f)) continue;
+            uint64_t h = seed ^ ((uint64_t)(uint32_t)p->ids[k] * 0x9e3779b97f4a7c15ull);
+            double g = -log(-log(p36_probe_u01(&h)));
+            double v = log((double)p->probs[k]) + g;
+            if (v > by) { by = v; y = p->ids[k]; }
+        }
+        for (int k = 0; k < q->n; k++) {
+            if (!(q->probs[k] > 0.0f)) continue;
+            uint64_t h = seed ^ ((uint64_t)(uint32_t)q->ids[k] * 0x9e3779b97f4a7c15ull);
+            double g = -log(-log(p36_probe_u01(&h)));
+            double v = log((double)q->probs[k]) + g;
+            if (v > bx) { bx = v; x = q->ids[k]; }
+        }
+        agree += (x >= 0 && x == y);
+    }
+    fprintf(stderr, "p36: coupling row=%d np=%d nq=%d amax=%.4f agumbel=%.4f draft_top=%d\n",
+            row, p->n, q->n, amax, (double)agree / NS, draft_token == q->top1_id);
+}
+
 /* Target verification supporting GPU-side penalties/logit_bias and exact
  * stochastic rejection + residual sampling.  Always leaves rt->spec_logits
  * and rt->logits containing exact RAW (unpenalized, unbiased) logits. */
@@ -748,6 +797,7 @@ static bool p36_vulkan_verify_suffix_spec(p36_session *s,
             }
         }
         int bonus = p_row.top1_id;
+        p36_spec_coupling_probe(&p_row, &draft_dists[i], i, verify[i + 1]);
         if (p36_spec_reject_and_resample(&p_row, &draft_dists[i], verify[i + 1],
                                          sp->rng, &bonus)) {
             commit_n++;
@@ -1006,6 +1056,770 @@ static int p36_session_eval_clover(p36_session *s, int first_token, int max_toke
     p36_gpu_set_wide_rows(false);
     return rc;
 }
+
+/* ---------------------------------------------------------------------------
+ * HR_COPYRUN: verify long verbatim copies from the context through the
+ * prefill path.
+ *
+ * A turn that rewrites a file, echoes an Edit tool's old_string or quotes
+ * code emits long stretches that already exist in the context.  Prompt lookup
+ * proposes them for free; verifying N of them is a prefill of N tokens with
+ * logits for every row, which runs on the batched (GEMM) path at prefill
+ * speed instead of the <=16-row verifier.  Greedy only, exact: a row is kept
+ * only while the target's argmax of the previous row equals it.
+ *
+ * Environment (read once):
+ *   HR_COPYRUN=1          enable (default off: behaviour unchanged)
+ *   HR_COPYRUN_MAX=N      largest window (default 256, <= P36_COPYRUN_MAX_W)
+ *   HR_COPYRUN_MIN=N      smallest window worth a prefill pass (default 32)
+ *   HR_COPYRUN_START=N    first window after a miss (default 64)
+ *   HR_COPYRUN_ORDER=N    tokens that must match before a copy is proposed (12)
+ *   HR_COPYRUN_STREAK=N   the copy must already have held for N tokens (default 64):
+ *                         a prefill window costs ~130 ms + ~1 ms/row on the BC250,
+ *                         so only long, proven copies pay; short ones stay with MTP
+ *   HR_COPYRUN_COOL=N     after a miss, no copy run for N tokens (default 16); a miss
+ *                         that kept fewer than HR_COPYRUN_MIN rows also doubles the
+ *                         streak requirement (up to 256) until a window fully holds
+ *   HR_COPYRUN_ESC=0      no escape proposer (see p36_copyrun_propose_escaped)
+ *   HR_COPYRUN_ESC_CHARS=N  escaped copies must already match N characters (default 160)
+ *   HR_COPYRUN_HEADG=N    output-projection rows per group (default 64)
+ *   HR_COPYRUN_MARGIN=X   greedy: a row's verdict counts only when its top-1/top-2
+ *                         logit gap is >= X (default 0 = off).  The prefill GEMMs
+ *                         accumulate in FP16, the decode kernels in FP32; a near tie
+ *                         is then decided by a plain one-token decode.  Measured
+ *                         14.12.: does not restore text identity (the state of the
+ *                         copied rows already carries batch numerics), so off.
+ *   HR_COPYRUN_LOG=1      one stderr line per window
+ *   HR_COPYRUN_SWITCH=F   A/B in one process: copy runs only while file F exists
+ *   HR_COPYRUN_PROF=N     diagnostics: sync after forward/head (timings in the log line);
+ *                         with P36_VK_PROF_KERNEL=1 a kernel table for the first N windows
+ * ------------------------------------------------------------------------- */
+static p36_gpu_tensor *g_copyrun_prev_h;   /* q4_last_h before the last copy run */
+
+typedef struct {
+    bool enabled;
+    bool log;
+    const char *switch_path;
+    int max_w;
+    int min_w;
+    int start_w;
+    int order;
+    int head_g;
+    int streak;
+    int cool;
+    int esc;
+    int esc_chars;
+    int prof;
+    float margin;
+} p36_copyrun_cfg_t;
+
+static int p36_copyrun_env_int(const char *name, int def, int lo, int hi) {
+    const char *v = getenv(name);
+    int x = def;
+    if (v && v[0]) x = atoi(v);
+    if (x < lo) x = lo;
+    if (x > hi) x = hi;
+    return x;
+}
+
+static const p36_copyrun_cfg_t *p36_copyrun_cfg(void) {
+    static p36_copyrun_cfg_t c;
+    static bool init;
+    if (!init) {
+        const char *v = getenv("HR_COPYRUN");
+        init = true;
+        c.enabled = v && v[0] && v[0] != '0';
+        c.log = getenv("HR_COPYRUN_LOG") != NULL;
+        c.switch_path = getenv("HR_COPYRUN_SWITCH");
+        if (c.switch_path && !c.switch_path[0]) c.switch_path = NULL;
+        c.max_w = p36_copyrun_env_int("HR_COPYRUN_MAX", 256, 2, P36_COPYRUN_MAX_W);
+        c.min_w = p36_copyrun_env_int("HR_COPYRUN_MIN", 32, 2, c.max_w);
+        c.start_w = p36_copyrun_env_int("HR_COPYRUN_START", 64, c.min_w, c.max_w);
+        c.order = p36_copyrun_env_int("HR_COPYRUN_ORDER", 12, 1, 256);
+        c.streak = p36_copyrun_env_int("HR_COPYRUN_STREAK", 64, 0, 1 << 20);
+        c.cool = p36_copyrun_env_int("HR_COPYRUN_COOL", 16, 0, 1 << 20);
+        c.esc = p36_copyrun_env_int("HR_COPYRUN_ESC", 1, 0, 1);
+        c.esc_chars = p36_copyrun_env_int("HR_COPYRUN_ESC_CHARS", 160, 16, 1 << 20);
+        {
+            const char *mv = getenv("HR_COPYRUN_MARGIN");
+            c.margin = (mv && mv[0]) ? (float)atof(mv) : 0.0f;
+            if (!(c.margin >= 0.0f)) c.margin = 0.0f;
+        }
+        c.head_g = p36_copyrun_env_int("HR_COPYRUN_HEADG", 64, 1, P36_COPYRUN_MAX_W);
+        c.prof = p36_copyrun_env_int("HR_COPYRUN_PROF", 0, 0, 1000000);
+        if (getenv("HR_COPYRUN_PROF") && c.prof == 0) c.prof = 1;
+        if (c.enabled)
+            fprintf(stderr, "p36: copyrun on: window %d..%d (start %d), order %d, streak %d, head rows %d, margin %.2f\n",
+                    c.min_w, c.max_w, c.start_w, c.order, c.streak, c.head_g, (double)c.margin);
+    }
+    return &c;
+}
+
+/* The switch file may carry overrides "min=N start=N max=N streak=N cool=N esc_chars=N"
+ * (A/B of copy-run settings in one process); an empty file keeps the environment settings.
+ * Re-parsed when the file's mtime/size change. */
+static void p36_copyrun_switch_overrides(p36_copyrun_cfg_t *c) {
+    static p36_copyrun_cfg_t base;
+    static bool have_base;
+    static struct timespec last_m;
+    static off_t last_sz = -1;
+    struct stat st;
+    if (!have_base) { base = *c; have_base = true; }
+    if (stat(c->switch_path, &st) != 0) return;
+    if (st.st_size == last_sz && st.st_mtim.tv_sec == last_m.tv_sec && st.st_mtim.tv_nsec == last_m.tv_nsec) return;
+    last_sz = st.st_size;
+    last_m = st.st_mtim;
+    c->min_w = base.min_w; c->start_w = base.start_w; c->max_w = base.max_w;
+    c->streak = base.streak; c->cool = base.cool; c->esc_chars = base.esc_chars;
+    char buf[256];
+    FILE *f = fopen(c->switch_path, "r");
+    if (!f) return;
+    const size_t n = fread(buf, 1, sizeof(buf) - 1u, f);
+    fclose(f);
+    buf[n] = '\0';
+    for (char *tok = strtok(buf, " \t\r\n"); tok; tok = strtok(NULL, " \t\r\n")) {
+        char *eq = strchr(tok, '=');
+        if (!eq) continue;
+        *eq = '\0';
+        const int x = atoi(eq + 1);
+        if (!strcmp(tok, "min")) c->min_w = x;
+        else if (!strcmp(tok, "start")) c->start_w = x;
+        else if (!strcmp(tok, "max")) c->max_w = x;
+        else if (!strcmp(tok, "streak")) c->streak = x;
+        else if (!strcmp(tok, "cool")) c->cool = x;
+        else if (!strcmp(tok, "esc_chars")) c->esc_chars = x;
+    }
+    if (c->max_w < 2) c->max_w = 2;
+    if (c->max_w > P36_COPYRUN_MAX_W) c->max_w = P36_COPYRUN_MAX_W;
+    if (c->min_w < 2) c->min_w = 2;
+    if (c->min_w > c->max_w) c->min_w = c->max_w;
+    if (c->start_w < c->min_w) c->start_w = c->min_w;
+    if (c->start_w > c->max_w) c->start_w = c->max_w;
+    if (c->streak < 0) c->streak = 0;
+    if (c->cool < 0) c->cool = 0;
+    if (c->esc_chars < 16) c->esc_chars = 16;
+    if (c->log)
+        fprintf(stderr, "p36: copyrun switch: window %d..%d (start %d), streak %d, cool %d, esc_chars %d\n",
+                c->min_w, c->max_w, c->start_w, c->streak, c->cool, c->esc_chars);
+}
+
+/* HR_LOOKUP_SWITCH=F - prompt-lookup rows in the MTP cycle only while file F exists. */
+static int p36_lookup_k_eff(const p36_engine *e) {
+    static int init;
+    static const char *sw;
+    if (!init) {
+        init = 1;
+        sw = getenv("HR_LOOKUP_SWITCH");
+        if (sw && !sw[0]) sw = NULL;
+    }
+    if (e->lookup_k <= 1 || !sw) return e->lookup_k;
+    return access(sw, F_OK) == 0 ? e->lookup_k : 0;
+}
+
+/* Opt-in: HR_MTP_DEEP=N continues the MTP draft chain up to N verify rows (<= 16) while every
+ * extra draft's margin is >= HR_MTP_DEEP_MARGIN (default 4.0); needs the per-row spec buffers, i.e. the
+ * runtime created with HR_LOOKUP_K > 1 (lookup rows may stay off via HR_LOOKUP_SWITCH).
+ * HR_MTP_DEEP_SWITCH=F: only while file F exists. */
+static int p36_mtp_deep_rows(const p36_engine *e, float *margin) {
+    static int init, rows;
+    static float m;
+    static const char *sw;
+    if (!init) {
+        const char *v = getenv("HR_MTP_DEEP"), *mv = getenv("HR_MTP_DEEP_MARGIN");
+        init = 1;
+        rows = (v && v[0]) ? atoi(v) : 0;
+        if (rows > 16) rows = 16;
+        if (rows > P36_MTP_MAX_DRAFT) rows = P36_MTP_MAX_DRAFT;
+        m = (mv && mv[0]) ? (float)atof(mv) : 4.0f;
+        sw = getenv("HR_MTP_DEEP_SWITCH");
+        if (sw && !sw[0]) sw = NULL;
+        if (rows > 0 && e->lookup_k <= 1) {
+            fprintf(stderr, "p36: HR_MTP_DEEP ignored (needs HR_LOOKUP_K > 1 for the per-row buffers)\n");
+            rows = 0;
+        }
+        if (rows > 0) fprintf(stderr, "p36: mtp deep chain up to %d rows, margin >= %.2f\n", rows, (double)m);
+    }
+    *margin = m;
+    if (rows <= 0 || (sw && access(sw, F_OK) != 0)) return 0;
+    return rows;
+}
+
+static bool p36_copyrun_active(void) {
+    p36_copyrun_cfg_t *c = (p36_copyrun_cfg_t *)p36_copyrun_cfg();
+    if (!c->enabled) return false;
+    if (!c->switch_path) return true;
+    if (access(c->switch_path, F_OK) != 0) return false;
+    p36_copyrun_switch_overrides(c);
+    return true;
+}
+
+/* Continuation of the newest earlier copy of the last `order` tokens of
+ * history = checkpoint + first_token whose match already extends back at
+ * least `streak` tokens.  Prefers the newest such match whose continuation
+ * fills k tokens, else the longest of the newest 32 matches.  Stops a
+ * proposal after EOS.  Returns the number of tokens written. */
+static int p36_copyrun_propose(const p36_session *s, int first_token, int order,
+                               int streak, int k, int eos_token, int *out) {
+    const int *v = s->checkpoint.v;
+    const uint32_t len = (uint32_t)s->checkpoint.len;
+    int cand[P36_COPYRUN_MAX_W];
+    int best = 0, seen = 0;
+    if (!v || order < 1 || k <= 0 || len < (uint32_t)order + 1u) return 0;
+    if (k > P36_COPYRUN_MAX_W) k = P36_COPYRUN_MAX_W;
+    const uint32_t L = len + 1u;                    /* history length incl. first_token */
+    const int *suf = v + (len - (uint32_t)(order - 1));  /* order-1 tokens before first_token */
+    for (uint32_t i = L - (uint32_t)order; i-- > 0u; ) {
+        if (v[i + (uint32_t)order - 1u] != first_token) continue;
+        if (order > 1 && memcmp(v + i, suf, (size_t)(order - 1) * sizeof(*v)) != 0) continue;
+        if (streak > order) {
+            /* history H[x] == v[x] for x < len; the suffix starts at L - order */
+            uint32_t m = (uint32_t)order;
+            while (m < (uint32_t)streak && i >= m - (uint32_t)order + 1u &&
+                   v[i - (m - (uint32_t)order) - 1u] == v[L - (uint32_t)order - (m - (uint32_t)order) - 1u])
+                m++;
+            if (m < (uint32_t)streak) { if (++seen >= 32) break; continue; }
+        }
+        const uint32_t c0 = i + (uint32_t)order;
+        uint32_t avail = L - c0;
+        if (avail > (uint32_t)k) avail = (uint32_t)k;
+        int n = 0;
+        for (uint32_t t = 0; t < avail; t++) {
+            int tok = c0 + t < len ? v[c0 + t] : first_token;
+            cand[n++] = tok;
+            if (tok == eos_token) break;
+        }
+        if (n > best) {
+            best = n;
+            memcpy(out, cand, (size_t)n * sizeof(*out));
+        }
+        if (best >= k || ++seen >= 32) break;
+    }
+    return best;
+}
+
+/* --- escape proposer -------------------------------------------------------
+ * Pi's edit tool takes `edits` as a JSON array inside the XML tool call, so
+ * oldText/newText arrive JSON-escaped (\n, \", \\) while the file came in
+ * raw through the read tool: the token sequences differ at every line end and
+ * the token proposer above never sees a long copy.  This one works on text:
+ * unescape the tail of the current JSON string, find it in the raw context
+ * text, escape the continuation and tokenize it together with the last few
+ * generated tokens (the proposal is used only if that re-tokenization
+ * reproduces those tokens, i.e. the boundary is the model's own). */
+static bool p36_copyrun_text_sync(p36_session *s) {
+    const int *v = s->checkpoint.v;
+    const int len = s->checkpoint.len;
+    if (!v) return false;
+    if (s->copyrun_text_n > len ||
+        (s->copyrun_text_n > 0 &&
+         memcmp(s->copyrun_text_ids, v, (size_t)s->copyrun_text_n * sizeof(int)) != 0)) {
+        s->copyrun_text_n = 0;
+        s->copyrun_text_len = 0;
+    }
+    if (len > s->copyrun_text_ids_cap) {
+        int cap = s->copyrun_text_ids_cap ? s->copyrun_text_ids_cap : 4096;
+        while (cap < len) cap *= 2;
+        int *ni = realloc(s->copyrun_text_ids, (size_t)cap * sizeof(int));
+        if (!ni) return false;
+        s->copyrun_text_ids = ni;
+        s->copyrun_text_ids_cap = cap;
+    }
+    for (int i = s->copyrun_text_n; i < len; i++) {
+        size_t n = 0;
+        char *piece = p36_token_text(s->engine, v[i], &n);
+        if (s->copyrun_text_len + n + 1 > s->copyrun_text_cap) {
+            size_t cap = s->copyrun_text_cap ? s->copyrun_text_cap : 65536;
+            while (cap < s->copyrun_text_len + n + 1) cap *= 2;
+            char *nt = realloc(s->copyrun_text, cap);
+            if (!nt) { free(piece); return false; }
+            s->copyrun_text = nt;
+            s->copyrun_text_cap = cap;
+        }
+        memcpy(s->copyrun_text + s->copyrun_text_len, piece, n);
+        s->copyrun_text_len += n;
+        s->copyrun_text[s->copyrun_text_len] = '\0';
+        s->copyrun_text_ids[i] = v[i];
+        free(piece);
+    }
+    s->copyrun_text_n = len;
+    return true;
+}
+
+static void p36_copyrun_buf_put(char **b, size_t *n, size_t *cap, const char *p, size_t k) {
+    if (*n + k + 1 > *cap) {
+        size_t c = *cap ? *cap : 1024;
+        while (c < *n + k + 1) c *= 2;
+        *b = xrealloc(*b, c);
+        *cap = c;
+    }
+    memcpy(*b + *n, p, k);
+    *n += k;
+    (*b)[*n] = '\0';
+}
+
+static int p36_copyrun_propose_escaped(p36_session *s, int first_token, int min_chars,
+                                       int k, int eos_token, int *out) {
+    enum { TAIL_TOK = 160, KEEP = 6 };
+    const int len = s->checkpoint.len;
+    int best = 0;
+    if (k <= 0 || len < TAIL_TOK || !p36_copyrun_text_sync(s)) return 0;
+    /* text of the last TAIL_TOK tokens (incl. first_token) */
+    char *t = NULL; size_t tn = 0, tcap = 0;
+    size_t keep_off = 0;   /* offset in t where the last KEEP tokens start */
+    for (int i = len - (TAIL_TOK - 1); i <= len; i++) {
+        size_t n = 0;
+        char *piece = p36_token_text(s->engine, i < len ? s->checkpoint.v[i] : first_token, &n);
+        if (i == len - (KEEP - 1)) keep_off = tn;
+        p36_copyrun_buf_put(&t, &tn, &tcap, piece, n);
+        free(piece);
+    }
+    /* current JSON string content: back to an unescaped quote or a raw newline */
+    size_t st = tn;
+    while (st > 0) {
+        char c = t[st - 1];
+        if (c == '\n') break;
+        if (c == '"') {
+            size_t bs = 0;
+            while (st - 1 > bs && t[st - 2 - bs] == '\\') bs++;
+            if ((bs & 1u) == 0) break;
+        }
+        st--;
+    }
+    if (st >= keep_off || tn - st < 16) { free(t); return 0; }
+    /* unescape t[st..tn) */
+    char *u = xmalloc(tn - st + 1); size_t un = 0; bool esc_seen = false;
+    for (size_t i = st; i < tn; i++) {
+        char c = t[i];
+        if (c == '\\' && i + 1 < tn) {
+            char d = t[++i];
+            esc_seen = true;
+            switch (d) {
+            case 'n': u[un++] = '\n'; break;
+            case 't': u[un++] = '\t'; break;
+            case 'r': u[un++] = '\r'; break;
+            case 'b': u[un++] = '\b'; break;
+            case 'f': u[un++] = '\f'; break;
+            case 'u':
+                if (i + 4 < tn) {
+                    unsigned cp = 0;
+                    for (int q = 1; q <= 4; q++) {
+                        char h = t[i + q]; cp <<= 4;
+                        cp |= (unsigned)(h >= '0' && h <= '9' ? h - '0' : (h | 32) - 'a' + 10) & 15u;
+                    }
+                    i += 4;
+                    if (cp < 0x80) u[un++] = (char)cp; else { free(u); free(t); return 0; }
+                } else { free(u); free(t); return 0; }
+                break;
+            default: u[un++] = d; break;
+            }
+        } else if (c == '\\') {
+            break;   /* dangling backslash: the escape is split across tokens */
+        } else {
+            u[un++] = c;
+        }
+    }
+    if (!esc_seen || un < 16) { free(u); free(t); return 0; }
+    /* newest occurrence in the context text of the unescaped tail, extended back */
+    const char *ctx = s->copyrun_text;
+    const size_t cn = s->copyrun_text_len;
+    const size_t probe = un < 32 ? un : 32;
+    const char *key = u + un - probe;
+    size_t hit = (size_t)-1, matched = 0;
+    for (size_t e = cn; e >= probe; e--) {
+        if (ctx[e - 1] != key[probe - 1] || memcmp(ctx + e - probe, key, probe) != 0) continue;
+        size_t m = probe;
+        while (m < un && m < e && ctx[e - 1 - m] == u[un - 1 - m]) m++;
+        if (m >= (size_t)min_chars) { hit = e; matched = m; break; }
+    }
+    free(u);
+    if (hit == (size_t)-1 || matched < (size_t)min_chars) { free(t); return 0; }
+    /* escape the continuation, re-tokenize with the last KEEP tokens */
+    char *x = NULL; size_t xn = 0, xcap = 0;
+    bool cut_at_block = false;
+    p36_copyrun_buf_put(&x, &xn, &xcap, t + keep_off, tn - keep_off);
+    size_t limit = (size_t)k * 6u + 64u;
+    /* An edit's oldText is one block: end the proposal where the source block
+     * ends (blank line), so the window fits the copy instead of overshooting
+     * into a miss and a replay. */
+    for (size_t i = hit; i < cn && xn < limit; i++) {
+        unsigned char c = (unsigned char)ctx[i];
+        if (c == '\n' && i + 1 < cn && ctx[i + 1] == '\n') { cut_at_block = true; break; }
+        char e2[8];
+        if (c == '"') p36_copyrun_buf_put(&x, &xn, &xcap, "\\\"", 2);
+        else if (c == '\\') p36_copyrun_buf_put(&x, &xn, &xcap, "\\\\", 2);
+        else if (c == '\n') p36_copyrun_buf_put(&x, &xn, &xcap, "\\n", 2);
+        else if (c == '\t') p36_copyrun_buf_put(&x, &xn, &xcap, "\\t", 2);
+        else if (c == '\r') p36_copyrun_buf_put(&x, &xn, &xcap, "\\r", 2);
+        else if (c < 0x20) { snprintf(e2, sizeof(e2), "\\u%04x", c); p36_copyrun_buf_put(&x, &xn, &xcap, e2, 6); }
+        else { char cc = (char)c; p36_copyrun_buf_put(&x, &xn, &xcap, &cc, 1); }
+    }
+    free(t);
+    p36_tokens tk = {0};
+    p36_tokenize_text(s->engine, x, &tk);
+    free(x);
+    /* the re-tokenization must start with the last KEEP real tokens */
+    bool same = tk.len > KEEP;
+    for (int q = 0; same && q < KEEP; q++) {
+        int real = (len - (KEEP - 1) + q) < len ? s->checkpoint.v[len - (KEEP - 1) + q] : first_token;
+        if (tk.v[q] != real) same = false;
+    }
+    if (same) {
+        /* drop the last token(s): the tail may be cut mid-word (length limit) or
+         * merge differently with the closing quote (block end) */
+        int n = tk.len - KEEP - (cut_at_block ? 1 : 2);
+        if (n > k) n = k;
+        for (int q = 0; q < n; q++) {
+            out[best++] = tk.v[KEEP + q];
+            if (tk.v[KEEP + q] == eos_token) break;
+        }
+    }
+    p36_tokens_free(&tk);
+    return best;
+}
+
+/* Output projection + per-row top-2 (ids and logits, 4 words per row) for the
+ * n final hidden rows in rt->norm, in groups of g rows (the logits never leave
+ * the device).  The last row's logits end in rt->logits for the next step. */
+static bool p36_copyrun_head_tops(p36_session *s, p36_vulkan_runtime *rt,
+                                  uint32_t n, uint32_t g, p36_gpu_tensor *tops) {
+    static p36_gpu_tensor *big;
+    static uint32_t big_rows;
+    p36_engine *e = s->engine;
+    p36_gpu_tensor *buf = rt->spec_logits;
+    const uint64_t erow = (uint64_t)P36_N_EMBD * sizeof(float);
+    const float out_scale = p36_tensor_scalar_or(&e->model, e->weights.output_scale, 1.0f);
+    const bool rot = p36_hadamard_rotate_enabled(e->weights.output);
+    if (g > (uint32_t)P36_MTP_MAX_DRAFT) {
+        if (!big || big_rows < g) {
+            p36_gpu_tensor_free(big);
+            big = p36_gpu_tensor_alloc((uint64_t)g * P36_N_VOCAB * sizeof(float));
+            big_rows = big ? g : 0u;
+        }
+        if (big) buf = big;
+        else g = (uint32_t)P36_MTP_MAX_DRAFT;
+    }
+    for (uint32_t r0 = 0; r0 < n; r0 += g) {
+        const uint32_t rows = n - r0 < g ? n - r0 : g;
+        p36_gpu_tensor *in = p36_gpu_tensor_view(rt->norm, (uint64_t)r0 * erow, (uint64_t)rows * erow);
+        p36_gpu_tensor *ids = p36_gpu_tensor_view(tops, (uint64_t)r0 * 4u * sizeof(int32_t),
+                                                  (uint64_t)rows * 4u * sizeof(int32_t));
+        bool ok = in && ids;
+        if (ok) {
+            if (rot) {
+                ok = p36_hadamard_prepare(rt, in, P36_N_EMBD, rows) &&
+                     p36_gpu_tensor_matmul_q8_or_float_scaled(&e->model, e->weights.output,
+                                                              in, rt->had_q8, buf,
+                                                              P36_N_EMBD, P36_N_VOCAB, rows, out_scale);
+            } else {
+                ok = p36_gpu_tensor_matmul_scaled(&e->model, e->weights.output, in, buf,
+                                                  P36_N_EMBD, P36_N_VOCAB, rows, out_scale);
+            }
+        }
+        ok = ok && p36_gpu_spec_verify_tops_vals(ids, buf, rows, P36_N_VOCAB);
+        if (ok && r0 + rows == n)
+            ok = p36_gpu_tensor_copy(rt->logits, 0, buf,
+                                     (uint64_t)(rows - 1u) * P36_N_VOCAB * sizeof(float),
+                                     (uint64_t)P36_N_VOCAB * sizeof(float)) != 0;
+        p36_gpu_tensor_free(in);
+        p36_gpu_tensor_free(ids);
+        if (!ok) return false;
+    }
+    return true;
+}
+
+/* Sampled copy run (temperature > 0, no penalties/bias): exact speculative
+ * sampling against a one-hot draft.  Row i's target distribution p_i accepts
+ * verify[i+1] with probability p_i(verify[i+1]); a rejection draws the next
+ * token from the residual (p_i without that token), a full accept draws the
+ * bonus from the last row.  Groups of <= 16 rows through rt->spec_logits and
+ * rt->spec_pack; groups after a rejection are never projected. */
+static bool p36_copyrun_sampled(p36_session *s, p36_vulkan_runtime *rt,
+                                const int *verify, int w, int eos_token,
+                                const p36_spec_params *sp,
+                                int *out_commit, int *out_bonus) {
+    p36_engine *e = s->engine;
+    const uint32_t g = (uint32_t)P36_MTP_MAX_DRAFT;
+    const uint64_t erow = (uint64_t)P36_N_EMBD * sizeof(float);
+    const float out_scale = p36_tensor_scalar_or(&e->model, e->weights.output_scale, 1.0f);
+    const bool rot = p36_hadamard_rotate_enabled(e->weights.output);
+    bool use_pack = false, need_full_sum = false;
+    float cut_scaled = P36_NEG_INF;
+    p36_spec_pack_choose_params(sp->temperature, sp->top_k, sp->top_p, sp->min_p,
+                                &use_pack, &cut_scaled, &need_full_sum);
+    uint32_t *pack_u = NULL;
+    p36_spec_dist p_row = {0}, q = {0};
+    bool ok = true, done = false;
+    int commit_n = 1, bonus = -1;
+    if (use_pack && rt->spec_pack) pack_u = xmalloc((size_t)P36_GPU_SPEC_PACK_BYTES(g));
+    for (uint32_t r0 = 0; ok && !done && r0 < (uint32_t)w; r0 += g) {
+        const uint32_t rows = (uint32_t)w - r0 < g ? (uint32_t)w - r0 : g;
+        const bool last_group = r0 + rows == (uint32_t)w;
+        p36_gpu_tensor *in = p36_gpu_tensor_view(rt->norm, (uint64_t)r0 * erow, (uint64_t)rows * erow);
+        ok = in != NULL;
+        if (ok) {
+            if (rot) {
+                ok = p36_hadamard_prepare(rt, in, P36_N_EMBD, rows) &&
+                     p36_gpu_tensor_matmul_q8_or_float_scaled(&e->model, e->weights.output,
+                                                              in, rt->had_q8, rt->spec_logits,
+                                                              P36_N_EMBD, P36_N_VOCAB, rows, out_scale);
+            } else {
+                ok = p36_gpu_tensor_matmul_scaled(&e->model, e->weights.output, in, rt->spec_logits,
+                                                  P36_N_EMBD, P36_N_VOCAB, rows, out_scale);
+            }
+        }
+        p36_gpu_tensor_free(in);
+        bool packed = false;
+        if (ok && pack_u &&
+            p36_gpu_spec_logits_pack(rt->spec_pack, rt->spec_logits, rows, P36_N_VOCAB,
+                                     sp->temperature, cut_scaled, need_full_sum)) {
+            packed = p36_gpu_tensor_read(rt->spec_pack, 0, pack_u, P36_GPU_SPEC_PACK_BYTES(rows)) != 0;
+        }
+        for (uint32_t r = 0; ok && r < rows; r++) {
+            const int i = (int)(r0 + r);         /* row i predicts the token after verify[i] */
+            bool got = packed && p36_spec_dist_from_packed(
+                &p_row, pack_u, r, rows, P36_GPU_SPEC_PACK_CAP, P36_N_VOCAB,
+                sp->temperature, sp->top_k, sp->top_p, sp->min_p, cut_scaled, need_full_sum);
+            if (!got) got = p36_spec_target_row_cpu_fallback(s, r, verify, sp, NULL, &p_row);
+            if (!got) { ok = false; break; }
+            if (i + 1 < w) {
+                int b = -1;
+                p36_spec_dist_set_onehot(&q, verify[i + 1]);
+                if (p36_spec_reject_and_resample(&p_row, &q, verify[i + 1], sp->rng, &b)) {
+                    commit_n++;
+                    if (verify[i + 1] == eos_token) { done = true; break; }
+                } else {
+                    bonus = b;
+                    done = true;
+                    break;
+                }
+            } else {
+                bonus = p36_spec_dist_sample(&p_row, sp->rng);
+                done = true;
+            }
+        }
+        if (ok && last_group && commit_n == w &&
+            !p36_gpu_tensor_copy(rt->logits, 0, rt->spec_logits,
+                                 (uint64_t)(rows - 1u) * P36_N_VOCAB * sizeof(float),
+                                 (uint64_t)P36_N_VOCAB * sizeof(float))) ok = false;
+    }
+    p36_spec_dist_free(&p_row);
+    p36_spec_dist_free(&q);
+    free(pack_u);
+    *out_commit = commit_n;
+    *out_bonus = bonus;
+    return ok;
+}
+
+/* One copy-run step.  Returns 0 when not taken (the caller runs its normal
+ * cycle), else the number of committed tokens (accepted[0..rc-1], accepted[0]
+ * == first_token), or -1 on error. */
+static int p36_session_eval_copyrun(p36_session *s, int first_token, int max_tokens,
+                                    int eos_token, const p36_spec_params *params,
+                                    int *accepted, int accepted_cap,
+                                    char *err, size_t errlen) {
+    static p36_gpu_tensor *tops_t;
+    const p36_copyrun_cfg_t *cfg = p36_copyrun_cfg();
+    p36_engine *e = s->engine;
+    p36_vulkan_runtime *rt = (p36_vulkan_runtime *)s->runtime;
+    int verify[P36_COPYRUN_MAX_W];
+    int32_t tops[4 * P36_COPYRUN_MAX_W];
+    bool decode_last = false;   /* the deciding row is a near tie: redo it as a decode */
+    if (!p36_copyrun_active() || !rt || !rt->logits || !rt->spec_logits || !rt->norm ||
+        first_token == eos_token || e->variant != P36_VARIANT_QWEN4EXP) return 0;
+    if (params && (params->presence_penalty != 0.0f || params->frequency_penalty != 0.0f ||
+                   (params->repeat_penalty != 0.0f && params->repeat_penalty != 1.0f) ||
+                   (params->bias && params->bias->n > 0))) return 0;
+    const bool stochastic = params && params->temperature > 0.0f && params->rng != NULL;
+    if (params && params->temperature > 0.0f && !stochastic) return 0;
+    if (stochastic && getenv("HR_COPYRUN_GREEDY_ONLY")) return 0;
+    int w = s->copyrun_w > 0 ? s->copyrun_w : cfg->start_w;
+    if (w > cfg->max_w) w = cfg->max_w;
+    if (w > accepted_cap) w = accepted_cap;
+    if (w > max_tokens) w = max_tokens;
+    if (w > s->ctx_size - s->checkpoint.len) w = s->ctx_size - s->checkpoint.len;
+    if (rt->prefill_cap > 0 && w > (int)rt->prefill_cap) w = (int)rt->prefill_cap;
+    if (w < cfg->min_w) return 0;
+    if ((uint32_t)s->checkpoint.len < s->copyrun_cool_until &&
+        s->copyrun_cool_until - (uint32_t)s->checkpoint.len <= (uint32_t)cfg->cool) return 0;
+    const int streak_need = s->copyrun_streak_need > cfg->streak ? s->copyrun_streak_need : cfg->streak;
+    verify[0] = first_token;
+    int n_prop = p36_copyrun_propose(s, first_token, cfg->order, streak_need, w - 1,
+                                     eos_token, verify + 1);
+    bool escaped = false;
+    if (n_prop + 1 < cfg->min_w && cfg->esc) {
+        const int chars = (int)((int64_t)cfg->esc_chars * streak_need / (cfg->streak > 0 ? cfg->streak : 1));
+        const int ne = p36_copyrun_propose_escaped(s, first_token, chars, w - 1, eos_token, verify + 1);
+        if (ne > n_prop) { n_prop = ne; escaped = true; }
+    }
+    if (n_prop + 1 < cfg->min_w) return 0;
+    if (w > n_prop + 1) w = n_prop + 1;
+
+    if (!tops_t) tops_t = p36_gpu_tensor_alloc((uint64_t)P36_COPYRUN_MAX_W * 4u * sizeof(int32_t));
+    if (!g_copyrun_prev_h)
+        g_copyrun_prev_h = p36_gpu_tensor_alloc((uint64_t)P36_Q4_HC * P36_N_EMBD * sizeof(float));
+    p36_gpu_tensor *prev_h = g_copyrun_prev_h;
+    if (!tops_t || !prev_h || !rt->q4_last_h || !rt->q4_x) return 0;
+
+    const uint32_t start_pos = (uint32_t)s->checkpoint.len;
+    if (!p36_session_reserve_kv(s, start_pos + (uint32_t)w, start_pos)) return 0;
+    /* The pre-window residual is needed by the MTP KV fill below and by a
+     * later rewind into this run (p36_session_rewind). */
+    if (!p36_gpu_tensor_copy(prev_h, 0, rt->q4_last_h, 0,
+                             (uint64_t)P36_Q4_HC * P36_N_EMBD * sizeof(float)) ||
+        !p36_vulkan_spec_frontier_snapshot(rt)) return 0;
+    static int prof_left = -1;
+    if (prof_left < 0) prof_left = cfg->prof;
+    const bool kprof = cfg->prof > 0 && prof_left > 0 && w >= 32;
+    if (kprof) p36_gpu_prof_reset();
+    const double t0 = p36_now_sec();
+    double t_host = 0.0, t_fwd = 0.0;
+
+    /* All rows through the batched path; logits_all_rows=true also keeps the
+     * Qwen4 forward from filling the MTP KV for rows that may be rejected. */
+    p36_gpu_set_micro_batch(false);
+    int commit_n = 1, bonus = -1;
+    bool ok = p36_forward_tokens_vulkan_into(s, verify, NULL, NULL, (uint32_t)w, start_pos,
+                                             NULL, true);
+    if (cfg->prof > 0) {
+        t_host = p36_now_sec();
+        p36_gpu_synchronize();
+        t_fwd = p36_now_sec();
+    }
+    if (ok && stochastic) {
+        ok = p36_copyrun_sampled(s, rt, verify, w, eos_token, params, &commit_n, &bonus);
+    } else if (ok) {
+        ok = p36_copyrun_head_tops(s, rt, (uint32_t)w, (uint32_t)cfg->head_g, tops_t) &&
+             p36_gpu_tensor_read(tops_t, 0, tops, (uint64_t)w * 4u * sizeof(int32_t));
+        if (ok) {
+            /* Row r is trusted when its gap top1-top2 >= margin.  Accept while
+             * trusted rows agree with the copy; the row that decides the next
+             * token (commit_n - 1) is redone as a decode if it is a near tie. */
+            for (int i = 1; i < w; i++) {
+                float v0, v1;
+                memcpy(&v0, &tops[4 * (i - 1) + 2], sizeof(v0));
+                memcpy(&v1, &tops[4 * (i - 1) + 3], sizeof(v1));
+                if (!(v0 - v1 >= cfg->margin)) { decode_last = true; break; }
+                if (tops[4 * (i - 1)] != verify[i]) break;
+                commit_n++;
+            }
+            if (commit_n == w) {
+                float v0, v1;
+                memcpy(&v0, &tops[4 * (w - 1) + 2], sizeof(v0));
+                memcpy(&v1, &tops[4 * (w - 1) + 3], sizeof(v1));
+                if (!(v0 - v1 >= cfg->margin)) decode_last = true;
+            }
+            for (int i = 0; i < commit_n; i++) {
+                if (verify[i] == eos_token) { commit_n = i + 1; decode_last = false; break; }
+            }
+        }
+    }
+    if (!ok) {
+        if (!p36_vulkan_spec_frontier_restore(rt)) p36_session_invalidate(s);
+        if (err && errlen) snprintf(err, errlen, "copy-run verify failed at pos %u", start_pos);
+        return -1;
+    }
+    const double t1 = p36_now_sec();
+    if (kprof) {
+        char lab[64];
+        snprintf(lab, sizeof(lab), "copyrun w=%d", w);
+        p36_gpu_prof_report(lab);
+        prof_left--;
+    }
+
+    if (commit_n == w && !decode_last) {
+        /* Full accept: the window's forward is the state.  Keep its frontier,
+         * then fill the MTP head's KV for these rows (slot p pairs token p
+         * with the target residual of p-1) so the next draft sees them. */
+        ok = p36_vulkan_update_last_h(rt, (uint32_t)w - 1u);
+        if (ok && rt->mtp_enabled && g_p36_qwen4.mtp_bcq_ready) {
+            ok = p36_qwen4_mtp_prefill_kv(s, verify, prev_h, rt->q4_x, NULL,
+                                          start_pos, (uint32_t)w);
+        }
+        if (!ok) {
+            if (err && errlen) snprintf(err, errlen, "copy-run commit failed at pos %u", start_pos);
+            p36_session_invalidate(s);
+            return -1;
+        }
+        if (!stochastic) {
+            s->gpu_top2[0] = tops[4 * (w - 1)];
+            s->gpu_top2[1] = tops[4 * (w - 1) + 1];
+            s->gpu_top2_valid = s->gpu_top2[0] >= 0 && s->gpu_top2[1] >= 0;
+        } else {
+            s->gpu_top2_valid = false;
+        }
+        s->logits_host_valid = false;
+    } else {
+        /* Miss at row commit_n: back to the snapshot, replay the kept prefix
+         * (its last row's argmax is the token the copy missed). */
+        if (!p36_vulkan_spec_frontier_restore(rt)) {
+            if (err && errlen) snprintf(err, errlen, "copy-run rollback failed at pos %u", start_pos);
+            p36_session_invalidate(s);
+            return -1;
+        }
+        if (decode_last) {
+            /* Near tie on the deciding row: the kept prefix minus its last token
+             * goes through the batch path, the last token through a plain
+             * one-token decode whose logits pick the next token. */
+            ok = true;
+            if (commit_n > 1) {
+                p36_gpu_set_micro_batch(commit_n - 1 <= P36_MTP_MAX_DRAFT);
+                ok = p36_forward_tokens_vulkan(s, verify, (uint32_t)commit_n - 1u, start_pos, false);
+                p36_gpu_set_micro_batch(false);
+            }
+            ok = ok && p36_forward_tokens_vulkan(s, verify + commit_n - 1, 1u,
+                                                 start_pos + (uint32_t)commit_n - 1u, true);
+        } else {
+            p36_gpu_set_micro_batch(commit_n <= P36_MTP_MAX_DRAFT);
+            ok = p36_forward_tokens_vulkan(s, verify, (uint32_t)commit_n, start_pos, true);
+            p36_gpu_set_micro_batch(false);
+        }
+        if (!ok) {
+            if (err && errlen) snprintf(err, errlen, "copy-run replay failed at pos %u", start_pos);
+            p36_session_invalidate(s);
+            return -1;
+        }
+    }
+    s->spec_bonus_valid = false;
+    s->spec_tail_tops_raw = false;
+    s->spec_tail_valid = false;
+    s->mtp_draft_valid = false;
+    s->mtp_draft_token = -1;
+    for (int i = 0; i < commit_n; i++) {
+        accepted[i] = verify[i];
+        p36_tokens_push(&s->checkpoint, verify[i]);
+    }
+    s->checkpoint_valid = true;
+    p36_mtp_stats_add(w, commit_n, commit_n == w);
+    if (stochastic && bonus >= 0 && verify[commit_n - 1] != eos_token)
+        p36_session_set_spec_bonus(s, bonus, params, verify, commit_n);
+    s->copyrun_tail_valid = true;
+    s->copyrun_tail_start = start_pos;
+    s->copyrun_tail_commit = commit_n;
+    /* Doubling while copies hold, back to the start width after a miss. */
+    if (commit_n == w && !decode_last) {
+        s->copyrun_w = w * 2 > cfg->max_w ? cfg->max_w : w * 2;
+        s->copyrun_streak_need = cfg->streak;
+    } else {
+        s->copyrun_w = cfg->start_w;
+        s->copyrun_cool_until = start_pos + (uint32_t)commit_n + (uint32_t)cfg->cool;
+        if (commit_n < cfg->min_w) {
+            int need = streak_need * 2;
+            s->copyrun_streak_need = need > 256 ? 256 : need;
+        }
+    }
+    if (cfg->log) {
+        const double t2 = p36_now_sec();
+        fprintf(stderr, "p36: copyrun pos=%u w=%d commit=%d prop=%d verify=%.2f commit=%.2f total=%.2f ms%s",
+                start_pos, w, commit_n, n_prop, (t1 - t0) * 1000.0, (t2 - t1) * 1000.0,
+                (t2 - t0) * 1000.0, stochastic ? " sampled" : (decode_last ? " tie" : ""));
+        if (escaped) fputs(" esc", stderr);
+        if (cfg->prof > 0)
+            fprintf(stderr, " host=%.2f fwd=%.2f head=%.2f", (t_host - t0) * 1000.0,
+                    (t_fwd - t0) * 1000.0, (t1 - t_fwd) * 1000.0);
+        fputc('\n', stderr);
+    }
+    return commit_n;
+}
 #endif
 
 int p36_session_eval_speculative(p36_session *s, int first_token,
@@ -1059,6 +1873,11 @@ int p36_session_eval_speculative(p36_session *s, int first_token,
         uint32_t start_pos;
         int prev_token;
         if (!rt || !rt->last_h || !rt->logits) return 0;
+        if (p36_copyrun_active()) {
+            int crc = p36_session_eval_copyrun(s, first_token, max_tokens, eos_token, params,
+                                               accepted, accepted_cap, err, errlen);
+            if (crc != 0) return crc;
+        }
 
         const bool stochastic = (params && params->temperature > 0.0f && params->rng != NULL);
         p36_spec_pen_table pt = {0};
@@ -1077,15 +1896,21 @@ int p36_session_eval_speculative(p36_session *s, int first_token,
             tf0 = p36_gpu_read_flushes();
         }
 
+        const int lookup_k_eff = p36_lookup_k_eff(e);
+        if (lookup_k_eff > draft_cap) draft_cap = lookup_k_eff;
+        float deep_margin = 0.0f;
+        const int deep_rows = p36_mtp_deep_rows(e, &deep_margin);
+        if (deep_rows > draft_cap) draft_cap = deep_rows;
         if (draft_cap > P36_MTP_MAX_DRAFT) draft_cap = P36_MTP_MAX_DRAFT;
         if (draft_cap > accepted_cap) draft_cap = accepted_cap;
         if (draft_cap > max_tokens) draft_cap = max_tokens;
         if (draft_cap > s->ctx_size - s->checkpoint.len) draft_cap = s->ctx_size - s->checkpoint.len;
         if (rt->prefill_cap > 0 && draft_cap > (int)rt->prefill_cap) draft_cap = (int)rt->prefill_cap;
         if (mtp_cap > draft_cap) mtp_cap = draft_cap;
+        const int mtp_cap_base = mtp_cap;
+        if (deep_rows > mtp_cap) mtp_cap = deep_rows < draft_cap ? deep_rows : draft_cap;
         /* Lookup drafts ride the same verifier: a repeat-heavy turn gets rows
          * for free, so the row budget is whichever source asks for more. */
-        if (e->lookup_k > draft_cap) draft_cap = e->lookup_k;
         if (mtp_cap > draft_cap) mtp_cap = draft_cap;
         if (first_token == eos_token || draft_cap <= 1) {
             if (p36_session_eval_internal(s, first_token, false, err, errlen) != 0) return -1;
@@ -1108,7 +1933,7 @@ int p36_session_eval_speculative(p36_session *s, int first_token,
          * target runs: the verify pass below covers the pending token and every
          * draft in one target forward, so a cycle costs one forward no matter
          * how deep the draft goes. */
-        if (e->lookup_k > 1 && draft_cap > 2)
+        if (lookup_k_eff > 1 && draft_cap > 2)
             lookup_n = p36_lookup_propose(s, e->lookup_order, draft_cap - 1, lookup);
         verify[0] = first_token;
         verify_n = 1;
@@ -1144,6 +1969,8 @@ int p36_session_eval_speculative(p36_session *s, int first_token,
              * stays lossless under rejection sampling.  Without it sampled
              * decode verified ~4 rows to commit 1.75 (79 vs 90 t/s plain). */
             if (e->mtp_margin > 0.0f && margin < e->mtp_margin) break;
+            /* HR_MTP_DEEP: rows beyond the normal chain only while the draft stays sure */
+            if (verify_n >= mtp_cap_base && margin < deep_margin) break;
             verify[verify_n++] = tok;
             prev_token = tok;
             n_draft++;
@@ -1282,6 +2109,9 @@ const float *p36_session_logits(p36_session *s, int *n_vocab) {
 static void p36_session_reset_runtime(p36_session *s) {
     if (!s) return;
     s->spec_tail_valid = false;
+    s->copyrun_tail_valid = false;
+    s->copyrun_cool_until = 0;
+    s->copyrun_streak_need = 0;
     s->spec_tail_tops_raw = false;
     s->spec_bonus_valid = false;
     s->logits_stale = false;
@@ -1323,6 +2153,36 @@ void p36_session_rewind(p36_session *s, int pos) {
     if (pos == s->checkpoint.len) return;
     s->spec_bonus_valid = false;
 #ifndef P36_NO_GPU
+    /* Cut inside the last copy run: restore its pre-window snapshot and
+     * replay the kept prefix (the copy run's rows have no per-row spec
+     * buffers, so p36_vulkan_spec_rewind cannot be used for them). */
+    if (s->copyrun_tail_valid && !getenv("P36_REWIND_FULL") &&
+        p36_engine_uses_vulkan_runtime(s->engine) &&
+        s->checkpoint.len == (int)s->copyrun_tail_start + s->copyrun_tail_commit &&
+        pos > (int)s->copyrun_tail_start && pos < s->checkpoint.len) {
+        const uint32_t start = s->copyrun_tail_start;
+        const uint32_t keep_n = (uint32_t)(pos - (int)start);
+        p36_vulkan_runtime *crt = (p36_vulkan_runtime *)s->runtime;
+        s->copyrun_tail_valid = false;
+        s->spec_tail_valid = false;
+        if (crt && g_copyrun_prev_h && crt->q4_last_h &&
+            p36_gpu_tensor_copy(crt->q4_last_h, 0, g_copyrun_prev_h, 0,
+                                (uint64_t)P36_Q4_HC * P36_N_EMBD * sizeof(float)) &&
+            p36_vulkan_spec_frontier_restore(crt)) {
+            bool ok;
+            p36_gpu_set_micro_batch(keep_n <= (uint32_t)P36_MTP_MAX_DRAFT);
+            ok = p36_forward_tokens_vulkan(s, s->checkpoint.v + start, keep_n, start, true);
+            p36_gpu_set_micro_batch(false);
+            if (ok) {
+                if (getenv("HR_COPYRUN_LOG"))
+                    fprintf(stderr, "p36: copyrun rewind keep_n=%u\n", keep_n);
+                s->checkpoint.len = pos;
+                return;
+            }
+        }
+        /* fall through to the full resync below */
+    }
+    s->copyrun_tail_valid = false;
     /* Cheap path: the cut is inside the verified tail of the last speculative step. */
     if (s->spec_tail_valid && !getenv("P36_REWIND_FULL") && p36_engine_uses_vulkan_runtime(s->engine) &&
         s->checkpoint.len == (int)s->spec_tail_start + s->spec_tail_commit &&
@@ -2302,10 +3162,19 @@ int p36_session_score_tokens(p36_session *s, const p36_tokens *tokens, int first
         return 1;
     }
     if ((uint32_t)tokens->len < cap) cap = (uint32_t)tokens->len;
+    /* Prefill diagnostics: P36_SCORE_CHUNK=<rows> scores the rows feeding [first, len) in chunks of
+     * that size (the prefix before first-1 still runs in prefill_cap chunks, no logits), so the logit
+     * buffer stays small; P36_SCORE_LOGITS=<file> appends every scored logit row as f16. */
+    const char *sc_env = getenv("P36_SCORE_CHUNK");
+    const uint32_t score_chunk = (sc_env && atoi(sc_env) > 0) ? (uint32_t)atoi(sc_env) : 0u;
+    const char *lg_path = getenv("P36_SCORE_LOGITS");
+    FILE *lg_f = (lg_path && lg_path[0]) ? fopen(lg_path, "ab") : NULL;
+    uint16_t *lg_half = lg_f ? malloc((size_t)n_vocab * sizeof(uint16_t)) : NULL;
+    const uint32_t buf_rows = (score_chunk && score_chunk < cap) ? score_chunk : cap;
     /* Host-readable, not scratch: scratch can come from the device-private
      * pool, which has no host mapping, and these rows are read back. */
-    p36_gpu_tensor *all = p36_gpu_tensor_alloc((uint64_t)cap * stride * sizeof(float));
-    float *row = malloc((size_t)stride * sizeof(float) * cap);
+    p36_gpu_tensor *all = p36_gpu_tensor_alloc((uint64_t)buf_rows * stride * sizeof(float));
+    float *row = malloc((size_t)stride * sizeof(float) * buf_rows);
     if (!all || !row) {
         p36_gpu_tensor_free(all);
         free(row);
@@ -2318,6 +3187,10 @@ int p36_session_score_tokens(p36_session *s, const p36_tokens *tokens, int first
     for (int i = 0; i < tokens->len && rc == 0; ) {
         int n = tokens->len - i;
         if (n > (int)cap) n = (int)cap;
+        if (score_chunk) {
+            if (i < first - 1 && i + n > first - 1) n = first - 1 - i;   /* end the prefix at first-1 */
+            else if (i >= first - 1 && n > (int)score_chunk) n = (int)score_chunk;
+        }
         /* Row r predicts tokens[i + r + 1]; only keep rows feeding [first, len). */
         int r0 = first - 1 - i;
         if (r0 < 0) r0 = 0;
@@ -2354,12 +3227,21 @@ int p36_session_score_tokens(p36_session *s, const p36_tokens *tokens, int first
                     ? (float)(lse - lg[target]) : NAN;
                 if (argmax_out) argmax_out[o] = am;
                 if (pmax_out) pmax_out[o] = (float)exp((double)mx - lse);
+                if (lg_f && lg_half) {
+                    for (uint32_t k = 0; k < n_vocab; k++) {
+                        _Float16 hv = (_Float16)lg[k];
+                        memcpy(&lg_half[k], &hv, 2);
+                    }
+                    fwrite(lg_half, sizeof(uint16_t), n_vocab, lg_f);
+                }
             }
         }
         i += n;
     }
     p36_gpu_tensor_free(all);
     free(row);
+    if (lg_f) fclose(lg_f);
+    free(lg_half);
     p36_session_invalidate(s);
     return rc;
 #else

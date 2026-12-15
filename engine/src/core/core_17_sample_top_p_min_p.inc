@@ -960,6 +960,12 @@ int p36_engine_open(p36_engine **out, const p36_engine_options *opt) {
     e->mtp_margin = opt->mtp_margin >= 0.0f ? opt->mtp_margin : 0.0f;
     e->lookup_order = opt->lookup_order > 0 ? opt->lookup_order : 3;
     e->lookup_k = opt->lookup_k > 0 ? opt->lookup_k : 0;
+    {
+        /* HR_LOOKUP_K=N overrides --lookup-k (a launcher may pass a fixed --lookup-k 0;
+         * the profile env can turn prompt-lookup rows on). HR_LOOKUP_SWITCH=F: rows only while F exists. */
+        const char *lk = getenv("HR_LOOKUP_K");
+        if (lk && lk[0]) e->lookup_k = atoi(lk) > 0 ? atoi(lk) : 0;
+    }
     if (e->lookup_k > P36_MTP_MAX_DRAFT) e->lookup_k = P36_MTP_MAX_DRAFT;
     if (opt->directional_steering_file && opt->directional_steering_file[0]) {
         e->directional_steering_file = p36_strdup(opt->directional_steering_file);

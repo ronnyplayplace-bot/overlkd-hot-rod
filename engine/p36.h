@@ -415,6 +415,11 @@ typedef struct {
     uint64_t *rng;
 } p36_spec_params;
 
+/* HR_COPYRUN: one speculative step can accept up to this many tokens when a
+ * long verbatim copy from the context is verified through the prefill path.
+ * Callers that want copy runs pass accepted_cap >= this (+1 is harmless). */
+#define P36_COPYRUN_MAX_W 256
+
 int p36_session_eval_speculative(p36_session *s, int first_token,
                                  int max_tokens, int eos_token,
                                  const p36_spec_params *params,

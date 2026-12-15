@@ -2,6 +2,59 @@ static bool p36_vk_use_attn_qtile2(void) {
     return p36_vk_have_subgroups(true) && p36_vk_env_default_on("P36_VK_ATTN_QTILE2");
 }
 
+/* ---- prefill switches (P36_PF2K) -------------------------------------------------------------
+ * Letters (unset/empty/"0" = production, "1" = all):
+ *   s = K-split for under-occupied Q8R prefill GEMMs (M > P36_BCQ_SPLITK_BIG_MAX rows),
+ *   d = delta-net prefill scan, 4 state columns per thread (same arithmetic, bit-identical),
+ *   p = PLE n-gram table look-ahead (MADV_WILLNEED for the next chunks; page-cache hint only),
+ *   q = Q6R prefill GEMM via mm16 (mm16 kernel, bit-identical, M >= 128),
+ *   b = bank mode (contexts past the 4096-token loan cut): cold-expert copies on several threads,
+ *   m = MoE gate_up with 128 gate + 128 up rows per workgroup (bit-identical),
+ *   x = Q8R prefill GEMM on an RNE f16 copy of X (bit-identical, shared across matrices with the same X).
+ * P36_PF2K_SWITCH=<file>: if set, the file's content (letters) is the arm; a missing file means
+ * production.  Re-read at most every 20 ms, so one process can alternate arms between requests. */
+static const char *p36_pf2k_letters(void) {
+    static char arm[32];
+    static uint64_t last_ns;
+    static int have_file = -1;
+    static const char *file;
+    if (have_file < 0) {
+        file = getenv("P36_PF2K_SWITCH");
+        have_file = (file && file[0]) ? 1 : 0;
+        if (!have_file) {
+            const char *v = getenv("P36_PF2K");
+            snprintf(arm, sizeof(arm), "%s", v ? v : "");
+            if (arm[0]) fprintf(stderr, "p36: P36_PF2K=%s\n", arm);
+        }
+    }
+    if (have_file) {
+        uint64_t now = p36_vk_now_ns();
+        if (last_ns == 0 || now - last_ns > 20000000ull) {
+            last_ns = now;
+            char tmp[32] = {0};
+            FILE *f = fopen(file, "r");
+            if (f) {
+                if (!fgets(tmp, sizeof(tmp), f)) tmp[0] = 0;
+                fclose(f);
+                for (char *p = tmp; *p; p++) if (*p == '\n' || *p == '\r' || *p == ' ') { *p = 0; break; }
+            }
+            if (strcmp(tmp, arm)) {
+                fprintf(stderr, "p36: P36_PF2K arm '%s' -> '%s'\n", arm, tmp);
+                snprintf(arm, sizeof(arm), "%s", tmp);
+            }
+        }
+    }
+    return arm;
+}
+
+static bool p36_pf2k_on(char c) {
+    const char *a = p36_pf2k_letters();
+    if (!a[0] || !strcmp(a, "0")) return false;
+    return !strcmp(a, "1") || strchr(a, c) != NULL;
+}
+
+int p36_gpu_pf2k_on(int c) { return p36_pf2k_on((char)c) ? 1 : 0; }
+
 /* Flash-attention replacement for attn_prefill_qtile2{_gqa6} (GQA 6 dense,
  * GQA 8 MoE).  P36_VK_ATTN_FA=0 falls back to qtile2 for parity A/B. */
 static bool p36_vk_use_attn_fa(void) {
@@ -494,6 +547,7 @@ static int p36_vk_kernel_init(p36_vk_kernel *k) {
         "bcq_",
         "qsa_score",
         "qsa_attn_pf_gqa8",
+        "delta_net_prefill",   /* PF2K: 32/64-thread workgroups */
     };
     /* The old suffix test was "_mmq.spv", which misses the _r4 / _bm64
      * variants because those end in "_mmq_r4.spv".  Specifically

@@ -319,6 +319,14 @@ static bool p36_vulkan_runtime_reset(p36_vulkan_runtime *rt) {
     return true;
 }
 
+extern uint32_t hr_loan_acquire(const void *);
+extern void hr_loan_drop(const void *);
+extern p36_gpu_tensor *hr_loan_kv(const void *,unsigned);
+extern uint32_t hr_loan_reserve(const void *,uint32_t,uint32_t);
+/* Bank-free profiles: true when the model was loaded with HR_BCQ_BANKS=40 (loan
+ * profile). Bank-free profiles (HR_BCQ_BANKS unset/0: every expert resident)
+ * allocate their own KV like upstream PreonStar and grow it on demand. */
+static bool p36_hr_banked = false;
 static void p36_vulkan_runtime_free(p36_vulkan_runtime *rt) {
     if (!rt) return;
     if (rt->ink) {
@@ -402,6 +410,7 @@ static void p36_vulkan_runtime_free(p36_vulkan_runtime *rt) {
         p36_gpu_tensor_free(rt->qsa_spec_kraw_tail[il]);
         p36_gpu_tensor_free(rt->qsa_spec_qk_rows[il]);
     }
+    hr_loan_drop(rt);
     free(rt);
 }
 
@@ -464,6 +473,41 @@ static p36_vulkan_runtime *p36_vulkan_runtime_create(int ctx_size,
         rt->field = p36_gpu_tensor_alloc((uint64_t)(n) * sizeof(float)); \
         if (!rt->field) goto fail; \
     } while (0)
+
+    const char *fit_env=getenv("P36_BCQ_FIT");
+    const bool fit=fit_env && fit_env[0]=='1' && !fit_env[1];
+    if (fit_env && !fit && !(fit_env[0]=='0' && !fit_env[1])) goto fail;
+    const char *fixed_env=getenv("P36_BCQ_FIXED_KV");
+    if (fixed_env && !(fixed_env[0]=='0' && !fixed_env[1])) {
+        if (!fit || fixed_env[0]!='1' || fixed_env[1]) goto fail;
+        kv_cap=(uint32_t)ctx_size;
+        fprintf(stderr,"BCQ_FIT fixed_kv=%u\n",kv_cap);
+    }
+    if (fit) {
+        if (g_p36_shape.variant!=P36_VARIANT_QWEN4EXP || !g_p36_qwen4.mtp_bcq_ready ||
+            !enable_mtp || quality || ssd_streaming || P36_MODEL_DENSE ||
+            getenv("P36_VK_SKIP_BARRIERS") || getenv("P36_QSA_DISABLE") ||
+            (prefill_cap!=512 && prefill_cap!=1024) || ctx_size>131072 ||
+            P36_N_EMBD!=2048 || P36_N_HEAD!=16 || P36_N_HEAD_KV!=2 ||
+            P36_N_HEAD_DIM!=256 || P36_N_VALUE_DIM!=256 || P36_N_SSM_INNER!=4096 ||
+            P36_N_SSM_CONV_DIM!=8192 || P36_N_EXPERT_USED!=8 || P36_N_EXPERT!=256 ||
+            P36_N_FF_SHARED!=512 || P36_Q4_HC!=4 || P36_Q4_HC_LOW_RANK!=256 ||
+            !p36_gpu_attn_fused_enabled()) {
+            fprintf(stderr,"BCQ_FIT rejected configuration\n");
+            goto fail;
+        }
+        rt->q4_seq=p36_gpu_tensor_alloc((uint64_t)prefill_cap*16384u*4u);
+        if (!rt->q4_seq) goto fail;
+        fprintf(stderr,"BCQ_FIT cap=%u ctx=%d arena=%llu\n",prefill_cap,ctx_size,
+                (unsigned long long)prefill_cap*16384u*4u);
+    }
+    if (p36_hr_banked &&
+        (!fit || !fixed_env || strcmp(fixed_env,"1") || ctx_size!=131072 ||
+        kv_cap!=131072 || P36_N_LAYER!=40 || P36_FULL_ATTENTION_INTERVAL!=4 ||
+        cache_type_k!=P36_KV_CACHE_Q8_0 || cache_type_v!=P36_KV_CACHE_Q4_0 ||
+        k_row_bytes!=544 || v_row_bytes!=288 || prefill_cap!=512 ||
+        !(kv_cap=hr_loan_acquire(rt)))) goto fail;
+    if (!p36_hr_banked) fprintf(stderr,"BCQ_RESIDENT kv_cap=%u ctx=%d (no banks)\n",kv_cap,ctx_size);
     P36_GPU_ALLOC_F32(hidden, P36_N_EMBD);
     P36_GPU_ALLOC_F32(next_hidden, P36_N_EMBD);
     P36_GPU_ALLOC_F32(embed_stage[0], P36_N_EMBD);
@@ -480,9 +524,9 @@ static p36_vulkan_runtime *p36_vulkan_runtime_create(int ctx_size,
         p36_gpu_tensor_alloc_scratch((uint64_t)((q8_width + P36_QK_K - 1u) / P36_QK_K) * P36_VK_Q8_K_BYTES * prefill_cap);
     if (!rt->inp_q8) goto fail;
     P36_GPU_ALLOC_SCRATCH_F32(attn_qg, P36_N_HEAD * P36_N_HEAD_DIM * 2u);
-    P36_GPU_ALLOC_SCRATCH_F32(attn_q, P36_N_HEAD * P36_N_HEAD_DIM);
-    P36_GPU_ALLOC_SCRATCH_F32(attn_k, P36_N_HEAD_KV * P36_N_HEAD_DIM);
-    P36_GPU_ALLOC_SCRATCH_F32(attn_v, P36_N_HEAD_KV * P36_N_VALUE_DIM);
+    { if(fit){rt->attn_q=p36_gpu_tensor_view(rt->q4_seq,(uint64_t)prefill_cap*12288u*4u,(uint64_t)(P36_N_HEAD * P36_N_HEAD_DIM)*prefill_cap*4u); if(!rt->attn_q)goto fail;}else{P36_GPU_ALLOC_SCRATCH_F32(attn_q, P36_N_HEAD * P36_N_HEAD_DIM);} }
+    { if(fit){rt->attn_k=p36_gpu_tensor_view(rt->q4_seq,(uint64_t)prefill_cap*0u*4u,(uint64_t)(P36_N_HEAD_KV * P36_N_HEAD_DIM)*prefill_cap*4u); if(!rt->attn_k)goto fail;}else{P36_GPU_ALLOC_SCRATCH_F32(attn_k, P36_N_HEAD_KV * P36_N_HEAD_DIM);} }
+    { if(fit){rt->attn_v=p36_gpu_tensor_view(rt->q4_seq,(uint64_t)prefill_cap*512u*4u,(uint64_t)(P36_N_HEAD_KV * P36_N_VALUE_DIM)*prefill_cap*4u); if(!rt->attn_v)goto fail;}else{P36_GPU_ALLOC_SCRATCH_F32(attn_v, P36_N_HEAD_KV * P36_N_VALUE_DIM);} }
     P36_GPU_ALLOC_SCRATCH_F32(attn_out, P36_N_SSM_INNER);
     if (g_p36_hadamard.enabled) {
         uint32_t had_width = P36_N_EMBD;
@@ -522,7 +566,7 @@ static p36_vulkan_runtime *p36_vulkan_runtime_create(int ctx_size,
         P36_GPU_ALLOC_F32(recur_window, (uint64_t)P36_N_SSM_CONV * P36_N_SSM_CONV_DIM);
     if (!P36_MODEL_DENSE)
         P36_GPU_ALLOC_F32(recur_conv, P36_N_SSM_CONV_DIM);
-    rt->recur_z = p36_gpu_tensor_view(rt->attn_q, 0,
+    rt->recur_z = fit ? p36_gpu_tensor_view(rt->q4_seq,(uint64_t)prefill_cap*12288u*4u,(uint64_t)prefill_cap*4096u*4u) : p36_gpu_tensor_view(rt->attn_q, 0,
         (uint64_t)P36_N_SSM_INNER * prefill_cap * sizeof(float));
     if (!rt->recur_z) goto fail;
     if (!P36_MODEL_DENSE) {
@@ -538,17 +582,17 @@ static p36_vulkan_runtime *p36_vulkan_runtime_create(int ctx_size,
             (uint64_t)P36_N_SSM_INNER * prefill_cap * sizeof(float));
         if (!rt->recur_q || !rt->recur_k) goto fail;
     } else {
-        P36_GPU_ALLOC_F32(recur_q, P36_N_SSM_INNER);
-        P36_GPU_ALLOC_F32(recur_k, P36_N_SSM_INNER);
+        { if(fit){rt->recur_q=p36_gpu_tensor_view(rt->q4_seq,(uint64_t)prefill_cap*0u*4u,(uint64_t)(P36_N_SSM_INNER)*prefill_cap*4u); if(!rt->recur_q)goto fail;}else{P36_GPU_ALLOC_F32(recur_q, P36_N_SSM_INNER);} }
+        { if(fit){rt->recur_k=p36_gpu_tensor_view(rt->q4_seq,(uint64_t)prefill_cap*4096u*4u,(uint64_t)(P36_N_SSM_INNER)*prefill_cap*4u); if(!rt->recur_k)goto fail;}else{P36_GPU_ALLOC_F32(recur_k, P36_N_SSM_INNER);} }
     }
     if (!P36_MODEL_DENSE)
-        P36_GPU_ALLOC_F32(recur_v, P36_N_SSM_INNER);
+        { if(fit){rt->recur_v=p36_gpu_tensor_view(rt->q4_seq,(uint64_t)prefill_cap*8192u*4u,(uint64_t)(P36_N_SSM_INNER)*prefill_cap*4u); if(!rt->recur_v)goto fail;}else{P36_GPU_ALLOC_F32(recur_v, P36_N_SSM_INNER);} }
     rt->recur_proj = p36_gpu_tensor_view(rt->attn_out, 0,
         (uint64_t)P36_N_SSM_INNER * prefill_cap * sizeof(float));
     if (!rt->recur_proj) goto fail;
     if (P36_MODEL_DENSE) {
-        P36_GPU_ALLOC_SCRATCH_F32(ffn_shared_gate, P36_N_FF_SHARED);
-        P36_GPU_ALLOC_SCRATCH_F32(ffn_shared_up, P36_N_FF_SHARED);
+        { if(fit){rt->ffn_shared_gate=p36_gpu_tensor_view(rt->attn_qg,(uint64_t)prefill_cap*0u*4u,(uint64_t)(P36_N_FF_SHARED)*prefill_cap*4u); if(!rt->ffn_shared_gate)goto fail;}else{P36_GPU_ALLOC_SCRATCH_F32(ffn_shared_gate, P36_N_FF_SHARED);} }
+        { if(fit){rt->ffn_shared_up=p36_gpu_tensor_view(rt->attn_qg,(uint64_t)prefill_cap*512u*4u,(uint64_t)(P36_N_FF_SHARED)*prefill_cap*4u); if(!rt->ffn_shared_up)goto fail;}else{P36_GPU_ALLOC_SCRATCH_F32(ffn_shared_up, P36_N_FF_SHARED);} }
         {
             uint64_t offset = 0;
 #define P36_GPU_ALIAS_DENSE_RECUR(field, n) do { \
@@ -572,28 +616,28 @@ static p36_vulkan_runtime *p36_vulkan_runtime_create(int ctx_size,
             (uint64_t)P36_N_FF_SHARED * prefill_cap * sizeof(float));
         if (!rt->ffn_shared_mid) goto fail;
     } else {
-        P36_GPU_ALLOC_F32(ffn_gate_logits, P36_N_EXPERT);
-        P36_GPU_ALLOC_U32(ffn_selected, P36_N_EXPERT_USED);
-        P36_GPU_ALLOC_F32(ffn_weights, P36_N_EXPERT_USED);
-        P36_GPU_ALLOC_SCRATCH_F32(ffn_shared_gate, P36_N_FF_SHARED);
-        P36_GPU_ALLOC_SCRATCH_F32(ffn_shared_up, P36_N_FF_SHARED);
-        P36_GPU_ALLOC_SCRATCH_F32(ffn_shared_mid, P36_N_FF_SHARED);
-        P36_GPU_ALLOC_SCRATCH_F32(ffn_shared_out, P36_N_EMBD);
-        P36_GPU_ALLOC_SCRATCH_F32(ffn_scalar, 1);
+        { if(fit){rt->ffn_gate_logits=p36_gpu_tensor_view(rt->recur_conv,(uint64_t)prefill_cap*0u*4u,(uint64_t)(P36_N_EXPERT)*prefill_cap*4u); if(!rt->ffn_gate_logits)goto fail;}else{P36_GPU_ALLOC_F32(ffn_gate_logits, P36_N_EXPERT);} }
+        { if(fit){rt->ffn_selected=p36_gpu_tensor_view(rt->recur_conv,(uint64_t)prefill_cap*768u*4u,(uint64_t)(P36_N_EXPERT_USED)*prefill_cap*4u); if(!rt->ffn_selected)goto fail;}else{P36_GPU_ALLOC_U32(ffn_selected, P36_N_EXPERT_USED);} }
+        { if(fit){rt->ffn_weights=p36_gpu_tensor_view(rt->recur_conv,(uint64_t)prefill_cap*512u*4u,(uint64_t)(P36_N_EXPERT_USED)*prefill_cap*4u); if(!rt->ffn_weights)goto fail;}else{P36_GPU_ALLOC_F32(ffn_weights, P36_N_EXPERT_USED);} }
+        { if(fit){rt->ffn_shared_gate=p36_gpu_tensor_view(rt->attn_qg,(uint64_t)prefill_cap*0u*4u,(uint64_t)(P36_N_FF_SHARED)*prefill_cap*4u); if(!rt->ffn_shared_gate)goto fail;}else{P36_GPU_ALLOC_SCRATCH_F32(ffn_shared_gate, P36_N_FF_SHARED);} }
+        { if(fit){rt->ffn_shared_up=p36_gpu_tensor_view(rt->attn_qg,(uint64_t)prefill_cap*512u*4u,(uint64_t)(P36_N_FF_SHARED)*prefill_cap*4u); if(!rt->ffn_shared_up)goto fail;}else{P36_GPU_ALLOC_SCRATCH_F32(ffn_shared_up, P36_N_FF_SHARED);} }
+        { if(fit){rt->ffn_shared_mid=p36_gpu_tensor_view(rt->attn_qg,(uint64_t)prefill_cap*1024u*4u,(uint64_t)(P36_N_FF_SHARED)*prefill_cap*4u); if(!rt->ffn_shared_mid)goto fail;}else{P36_GPU_ALLOC_SCRATCH_F32(ffn_shared_mid, P36_N_FF_SHARED);} }
+        { if(fit){rt->ffn_shared_out=p36_gpu_tensor_view(rt->attn_qg,(uint64_t)prefill_cap*1536u*4u,(uint64_t)(P36_N_EMBD)*prefill_cap*4u); if(!rt->ffn_shared_out)goto fail;}else{P36_GPU_ALLOC_SCRATCH_F32(ffn_shared_out, P36_N_EMBD);} }
+        { if(fit){rt->ffn_scalar=p36_gpu_tensor_view(rt->recur_conv,(uint64_t)prefill_cap*256u*4u,(uint64_t)(1)*prefill_cap*4u); if(!rt->ffn_scalar)goto fail;}else{P36_GPU_ALLOC_SCRATCH_F32(ffn_scalar, 1);} }
     }
     if (g_p36_shape.variant == P36_VARIANT_QWEN4EXP) {
         const uint32_t hc_dim = P36_Q4_HC * P36_N_EMBD;
         P36_GPU_ALLOC_F32(q4_x, hc_dim);
-        P36_GPU_ALLOC_SCRATCH_F32(q4_xn, hc_dim);
-        P36_GPU_ALLOC_SCRATCH_F32(q4_gate, hc_dim);
-        P36_GPU_ALLOC_F32(q4_li, P36_Q4_HC_LOW_RANK + P36_Q4_HC);
-        P36_GPU_ALLOC_F32(q4_lo, P36_Q4_HC_LOW_RANK);
+        { if(fit){rt->q4_xn=p36_gpu_tensor_view(rt->recur_conv,(uint64_t)prefill_cap*0u*4u,(uint64_t)(hc_dim)*prefill_cap*4u); if(!rt->q4_xn)goto fail;}else{P36_GPU_ALLOC_SCRATCH_F32(q4_xn, hc_dim);} }
+        { if(fit){rt->q4_gate=p36_gpu_tensor_view(rt->attn_qg,(uint64_t)prefill_cap*0u*4u,(uint64_t)(hc_dim)*prefill_cap*4u); if(!rt->q4_gate)goto fail;}else{P36_GPU_ALLOC_SCRATCH_F32(q4_gate, hc_dim);} }
+        { if(fit){rt->q4_li=p36_gpu_tensor_view(rt->q4_seq,(uint64_t)prefill_cap*0u*4u,(uint64_t)(P36_Q4_HC_LOW_RANK + P36_Q4_HC)*prefill_cap*4u); if(!rt->q4_li)goto fail;}else{P36_GPU_ALLOC_F32(q4_li, P36_Q4_HC_LOW_RANK + P36_Q4_HC);} }
+        { if(fit){rt->q4_lo=p36_gpu_tensor_view(rt->q4_seq,(uint64_t)prefill_cap*512u*4u,(uint64_t)(P36_Q4_HC_LOW_RANK)*prefill_cap*4u); if(!rt->q4_lo)goto fail;}else{P36_GPU_ALLOC_F32(q4_lo, P36_Q4_HC_LOW_RANK);} }
         P36_GPU_ALLOC_F32(q4_inj, P36_Q4_HC);
-        P36_GPU_ALLOC_F32(q4_v, P36_N_EMBD);
+        { if(fit){rt->q4_v=p36_gpu_tensor_view(rt->attn_out,(uint64_t)prefill_cap*0u*4u,(uint64_t)(P36_N_EMBD)*prefill_cap*4u); if(!rt->q4_v)goto fail;}else{P36_GPU_ALLOC_F32(q4_v, P36_N_EMBD);} }
         P36_GPU_ALLOC_F32(q4_e_stage[0], P36_Q4_PLE_HEADS * P36_Q4_PLE_DIM);
         P36_GPU_ALLOC_F32(q4_e_stage[1], P36_Q4_PLE_HEADS * P36_Q4_PLE_DIM);
         /* conv history (9 rows, (kernel-1) * dilation 3) + this chunk */
-        rt->q4_seq = p36_gpu_tensor_alloc((uint64_t)(9u + prefill_cap) * hc_dim * sizeof(float));
+        if (!fit) rt->q4_seq = p36_gpu_tensor_alloc((uint64_t)(9u + prefill_cap) * hc_dim * sizeof(float));
         rt->q4_ple_state = p36_gpu_tensor_alloc((uint64_t)9u * hc_dim * sizeof(float));
         rt->q4_last_h = p36_gpu_tensor_alloc((uint64_t)hc_dim * sizeof(float));
         if (!rt->q4_seq || !rt->q4_ple_state || !rt->q4_last_h ||
@@ -621,11 +665,11 @@ static p36_vulkan_runtime *p36_vulkan_runtime_create(int ctx_size,
             const uint32_t max_blk = ((uint32_t)ctx_size + 3u) >> 2u;
             const uint32_t sc_rows = prefill_cap < 64u ? prefill_cap : 64u;
             rt->qsa_max_blocks = max_blk;
-            rt->qsa_qk      = p36_gpu_tensor_alloc((uint64_t)prefill_cap * 640u * sizeof(float));
-            rt->qsa_k       = p36_gpu_tensor_alloc((uint64_t)prefill_cap * 128u * sizeof(float));
-            rt->qsa_q       = p36_gpu_tensor_alloc((uint64_t)prefill_cap * 512u * sizeof(float));
-            rt->qsa_scores  = p36_gpu_tensor_alloc((uint64_t)sc_rows * max_blk * sizeof(float));
-            rt->qsa_sel_blk = p36_gpu_tensor_alloc((uint64_t)prefill_cap * 512u * sizeof(uint32_t));
+            { if(fit){rt->qsa_qk=p36_gpu_tensor_view(rt->q4_seq,(uint64_t)prefill_cap*1024u*4u,(uint64_t)prefill_cap * 640u * sizeof(float)); if(!rt->qsa_qk)goto fail;}else{rt->qsa_qk      = p36_gpu_tensor_alloc((uint64_t)prefill_cap * 640u * sizeof(float));} }
+            { if(fit){rt->qsa_k=p36_gpu_tensor_view(rt->q4_seq,(uint64_t)prefill_cap*1664u*4u,(uint64_t)prefill_cap * 128u * sizeof(float)); if(!rt->qsa_k)goto fail;}else{rt->qsa_k       = p36_gpu_tensor_alloc((uint64_t)prefill_cap * 128u * sizeof(float));} }
+            { if(fit){rt->qsa_q=p36_gpu_tensor_view(rt->q4_seq,(uint64_t)prefill_cap*1792u*4u,(uint64_t)prefill_cap * 512u * sizeof(float)); if(!rt->qsa_q)goto fail;}else{rt->qsa_q       = p36_gpu_tensor_alloc((uint64_t)prefill_cap * 512u * sizeof(float));} }
+            { if(fit){rt->qsa_scores=p36_gpu_tensor_view(rt->q4_seq,(uint64_t)prefill_cap*2304u*4u,(uint64_t)sc_rows * max_blk * sizeof(float)); if(!rt->qsa_scores)goto fail;}else{rt->qsa_scores  = p36_gpu_tensor_alloc((uint64_t)sc_rows * max_blk * sizeof(float));} }
+            { if(fit){rt->qsa_sel_blk=p36_gpu_tensor_view(rt->q4_seq,(uint64_t)prefill_cap*7168u*4u,(uint64_t)prefill_cap * 512u * sizeof(uint32_t)); if(!rt->qsa_sel_blk)goto fail;}else{rt->qsa_sel_blk = p36_gpu_tensor_alloc((uint64_t)prefill_cap * 512u * sizeof(uint32_t));} }
             if (!rt->qsa_qk || !rt->qsa_k || !rt->qsa_q || !rt->qsa_scores || !rt->qsa_sel_blk) goto fail;
             for (uint32_t il = 0; il <= P36_N_LAYER; il++) {
                 if (il < P36_N_LAYER && !p36_layer_is_full_attention(il)) continue;
@@ -662,8 +706,10 @@ static p36_vulkan_runtime *p36_vulkan_runtime_create(int ctx_size,
         rt->mtp_full.type_v = cache_type_v;
         rt->mtp_full.k_row_bytes = k_row_bytes;
         rt->mtp_full.v_row_bytes = v_row_bytes;
-        rt->mtp_full.k = p36_gpu_tensor_alloc_uninitialized((uint64_t)kv_cap * k_row_bytes);
-        rt->mtp_full.v = p36_gpu_tensor_alloc_uninitialized((uint64_t)kv_cap * v_row_bytes);
+        rt->mtp_full.k = p36_hr_banked ? hr_loan_kv(rt,10u+0u) :
+            p36_gpu_tensor_alloc_uninitialized((uint64_t)kv_cap * k_row_bytes);
+        rt->mtp_full.v = p36_hr_banked ? hr_loan_kv(rt,10u+11u) :
+            p36_gpu_tensor_alloc_uninitialized((uint64_t)kv_cap * v_row_bytes);
         if (!rt->mtp_full.k || !rt->mtp_full.v) goto fail;
         P36_GPU_ALLOC_MTP_F32(mtp_tok_embd, P36_N_EMBD);
         P36_GPU_ALLOC_MTP_F32(mtp_e_norm, P36_N_EMBD);
@@ -687,8 +733,10 @@ static p36_vulkan_runtime *p36_vulkan_runtime_create(int ctx_size,
             rt->full[il].type_v = cache_type_v;
             rt->full[il].k_row_bytes = k_row_bytes;
             rt->full[il].v_row_bytes = v_row_bytes;
-            rt->full[il].k = p36_gpu_tensor_alloc_uninitialized((uint64_t)kv_cap * k_row_bytes);
-            rt->full[il].v = p36_gpu_tensor_alloc_uninitialized((uint64_t)kv_cap * v_row_bytes);
+            rt->full[il].k = p36_hr_banked ? hr_loan_kv(rt,il/4u+0u) :
+                p36_gpu_tensor_alloc_uninitialized((uint64_t)kv_cap * k_row_bytes);
+            rt->full[il].v = p36_hr_banked ? hr_loan_kv(rt,il/4u+11u) :
+                p36_gpu_tensor_alloc_uninitialized((uint64_t)kv_cap * v_row_bytes);
             if (!rt->full[il].k || !rt->full[il].v) goto fail;
         } else {
             rt->recurrent[il].conv = p36_gpu_tensor_alloc(hist_rows * P36_N_SSM_CONV_DIM * sizeof(float));
@@ -750,23 +798,32 @@ fail:
 static bool p36_vulkan_runtime_reserve_kv(p36_vulkan_runtime *rt,
                                           uint32_t need, uint32_t limit,
                                           uint32_t rows) {
-    if (!rt || need > limit || rows > need) return false;
-    for (uint32_t il = 0; il < P36_N_LAYER; il++) {
-        p36_vulkan_full_attn_cache *c;
-        uint32_t cap;
-        if (!p36_layer_is_full_attention(il)) continue;
-        c = &rt->full[il];
-        if (need <= c->cap) continue;
-        cap = p36_kv_next_cap(c->cap, need, limit);
-        if (!cap) return false;
-        /* Tight heap: retry with the exact need instead of the 1.25x step. */
-        if (!p36_vulkan_cache_reserve(c, cap, rows) &&
-            (need == cap || !p36_vulkan_cache_reserve(c, need, rows))) return false;
+    if (!p36_hr_banked) {
+        /* Bank-free: upstream PreonStar growth (1.25x steps, exact-need retry). */
+        if (!rt || need > limit || rows > need) return false;
+        for (uint32_t il = 0; il < P36_N_LAYER; il++) {
+            p36_vulkan_full_attn_cache *c;
+            uint32_t cap;
+            if (!p36_layer_is_full_attention(il)) continue;
+            c = &rt->full[il];
+            if (need <= c->cap) continue;
+            cap = p36_kv_next_cap(c->cap, need, limit);
+            if (!cap) return false;
+            if (!p36_vulkan_cache_reserve(c, cap, rows) &&
+                (need == cap || !p36_vulkan_cache_reserve(c, need, rows))) return false;
+        }
+        if (rt->mtp_enabled && need > rt->mtp_full.cap) {
+            uint32_t cap = p36_kv_next_cap(rt->mtp_full.cap, need, limit);
+            if (!cap || !p36_vulkan_cache_reserve(&rt->mtp_full, cap, rows)) return false;
+        }
+        return true;
     }
-    if (rt->mtp_enabled && need > rt->mtp_full.cap) {
-        uint32_t cap = p36_kv_next_cap(rt->mtp_full.cap, need, limit);
-        if (!cap || !p36_vulkan_cache_reserve(&rt->mtp_full, cap, rows)) return false;
-    }
+    if (!rt || limit!=131072u || need>limit || rows>need || !rt->mtp_enabled)
+        return false;
+    uint32_t cap=hr_loan_reserve(rt,need,rows);
+    if (!cap || cap<need) return false;
+    for (uint32_t i=3;i<40;i+=4) rt->full[i].cap=cap;
+    rt->mtp_full.cap=cap;
     return true;
 }
 #endif

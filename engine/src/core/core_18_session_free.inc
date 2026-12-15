@@ -3,6 +3,8 @@ void p36_session_free(p36_session *s) {
     s->engine->session_bytes -= s->reserved_context_bytes;
     s->engine->live_sessions--;
     p36_tokens_free(&s->checkpoint);
+    free(s->copyrun_text);
+    free(s->copyrun_text_ids);
     if (p36_engine_uses_vulkan_runtime(s->engine)) {
 #ifndef P36_NO_GPU
         p36_vulkan_runtime_free((p36_vulkan_runtime *)s->runtime);
@@ -97,12 +99,105 @@ void p36_session_set_cancel(p36_session *s, p36_session_cancel_fn fn, void *ud) 
  * s->logits.  The Vulkan runtime walks the range in prefill-sized batches;
  * the CPU path uses smaller layer-major chunks that keep recurrent state
  * updates ordered while batching projections and FFN work. */
+#ifndef P36_NO_GPU
+void p36_gpu_prof_reset(void);
+void p36_gpu_prof_report(const char *label);
+/* Diagnostics (no effect on tokens):
+ *   P36_PREFILL_PROF=<min tokens>  with P36_VK_PROF_KERNEL=1: kernel table per
+ *       prefill call of at least <min tokens> tokens (reset before, report after).
+ *   P36_PREFILL_CHUNK_FILE=<path>  read a chunk size from <path> on every prefill
+ *       call; it can only lower the runtime's prefill cap (one server process
+ *       measures several chunk sizes). */
+static uint32_t p36_session_prefill_chunk_file(void) {
+    const char *path = getenv("P36_PREFILL_CHUNK_FILE");
+    if (!path || !path[0]) return 0;
+    FILE *f = fopen(path, "r");
+    if (!f) return 0;
+    unsigned v = 0;
+    if (fscanf(f, "%u", &v) != 1) v = 0;
+    fclose(f);
+    return v;
+}
+#endif
+
+/* PF2K 'p': PLE look-ahead.  The layer-1 PLE gathers 16 random rows per token from the
+ * 10.7 GiB n-gram table (NVMe mmap, MADV_RANDOM); p36_qwen4_ple_vulkan asks for a chunk's pages only
+ * when that chunk is recorded, so a fresh prompt waits on the disk chunk by chunk.  Here the rows of
+ * the next P36_PF2K_PLE_AHEAD tokens (default 2048) are hashed from the prompt and handed to a
+ * background thread as MADV_WILLNEED, so the reads run while the GPU works on earlier chunks.
+ * Only page-cache hints: no effect on any value. */
+int p36_gpu_pf2k_on(int c);
+typedef struct { void **addr; size_t *len; uint32_t n; } p36_ple_pf_job;
+static pthread_t p36_ple_pf_thread;
+static bool p36_ple_pf_running;
+static void *p36_ple_pf_main(void *arg) {
+    p36_ple_pf_job *j = arg;
+    for (uint32_t i = 0; i < j->n; i++) madvise(j->addr[i], j->len[i], MADV_WILLNEED);
+    free(j->addr); free(j->len); free(j);
+    return NULL;
+}
+static void p36_ple_prefetch(const p36_tokens *prompt, int p0, int p1) {
+    const p36_qwen4_weights *q = &g_p36_qwen4;
+    if (!q->ple_table || !q->ple_model.map || p1 <= p0) return;
+    if (p36_ple_pf_running) { pthread_join(p36_ple_pf_thread, NULL); p36_ple_pf_running = false; }
+    const p36_tensor *tab = q->ple_table;
+    const uint64_t row_bytes = tab->bytes / tab->dim[1];
+    const uintptr_t page = (uintptr_t)sysconf(_SC_PAGESIZE);
+    p36_ple_pf_job *j = malloc(sizeof(*j));
+    const uint32_t n = (uint32_t)(p1 - p0) * P36_Q4_PLE_HEADS;
+    if (!j) return;
+    j->addr = malloc(sizeof(void *) * n); j->len = malloc(sizeof(size_t) * n); j->n = 0;
+    if (!j->addr || !j->len) { free(j->addr); free(j->len); free(j); return; }
+    const uint32_t per_gram = P36_Q4_PLE_HEADS / (P36_Q4_PLE_NGRAM - 1u);
+    for (int t = p0; t < p1; t++) {
+        uint64_t ctx[P36_Q4_PLE_NGRAM];
+        bool cut = false;
+        ctx[0] = (uint64_t)(uint32_t)prompt->v[t];
+        for (uint32_t k = 1; k < P36_Q4_PLE_NGRAM; k++) {
+            int64_t tok = (t >= (int)k) ? prompt->v[t - (int)k] : -1;
+            cut = cut || tok < 0 || tok == (int64_t)q->ple_eos_id;
+            ctx[k] = cut ? q->ple_eos_id : (uint64_t)tok;
+        }
+        for (uint32_t gn = 2; gn <= P36_Q4_PLE_NGRAM; gn++) {
+            uint64_t mixed = ctx[0] * q->ple_mult[0];
+            for (uint32_t jj = 1; jj < gn; jj++) mixed ^= ctx[jj] * q->ple_mult[jj];
+            for (uint32_t g = 0; g < per_gram; g++) {
+                const uint32_t h = (gn - 2u) * per_gram + g;
+                const uint64_t row = mixed % q->ple_vocab[h] + q->ple_offset[h];
+                const uintptr_t a = (uintptr_t)(q->ple_model.map + tab->abs_offset + row * row_bytes);
+                const uintptr_t a0 = a & ~(page - 1u);
+                j->addr[j->n] = (void *)a0; j->len[j->n] = (size_t)((a + row_bytes) - a0); j->n++;
+            }
+        }
+    }
+    if (pthread_create(&p36_ple_pf_thread, NULL, p36_ple_pf_main, j) == 0) p36_ple_pf_running = true;
+    else { free(j->addr); free(j->len); free(j); }
+}
+
 static int p36_session_prefill_range(p36_session *s, const p36_tokens *prompt, int start,
                                      char *err, size_t errlen) {
     int i = start;
 #ifndef P36_NO_GPU
     if (start == 0 && p36_engine_uses_vulkan_runtime(s->engine)) {
         p36_gpu_stream_expert_cache_reset_route_hotness();
+    }
+    const char *pf_env = getenv("P36_PREFILL_PROF");
+    const bool pf_prof = pf_env && pf_env[0] && p36_engine_uses_vulkan_runtime(s->engine) &&
+                         prompt->len - start >= atoi(pf_env);
+    const uint32_t pf_chunk = p36_session_prefill_chunk_file();
+    const bool ple_ahead = g_p36_shape.variant == P36_VARIANT_QWEN4EXP &&
+                           p36_engine_uses_vulkan_runtime(s->engine) && p36_gpu_pf2k_on('p');
+    int ple_until = start;
+    static int ple_ahead_tok = -1;
+    if (ple_ahead_tok < 0) {
+        const char *v = getenv("P36_PF2K_PLE_AHEAD");
+        ple_ahead_tok = (v && v[0]) ? atoi(v) : 2048;
+    }
+    double pf_t0 = 0.0;
+    if (pf_prof) {
+        p36_gpu_prof_reset();
+        struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts);
+        pf_t0 = (double)ts.tv_sec + (double)ts.tv_nsec * 1e-9;
     }
 #endif
     /* Reserve KV for the full incoming prompt upfront so multi-chunk prefills
@@ -124,6 +219,7 @@ static int p36_session_prefill_range(p36_session *s, const p36_tokens *prompt, i
         if (p36_engine_uses_vulkan_runtime(s->engine)) {
             p36_vulkan_runtime *rt = (p36_vulkan_runtime *)s->runtime;
             if (rt && n > (int)rt->prefill_cap) n = (int)rt->prefill_cap;
+            if (pf_chunk && n > (int)pf_chunk) n = (int)pf_chunk;
         } else
 #endif
         {
@@ -137,6 +233,16 @@ static int p36_session_prefill_range(p36_session *s, const p36_tokens *prompt, i
         }
         compute_logits = (i + n) == prompt->len;
 #ifndef P36_NO_GPU
+        if (ple_ahead) {
+            /* rows of this chunk are asked for by the PLE layer itself; hint the following ones */
+            int want = i + n + ple_ahead_tok;
+            if (want > prompt->len) want = prompt->len;
+            int from = ple_until > i + n ? ple_until : i + n;
+            if (want - from >= 64 || (want == prompt->len && want > from)) {
+                p36_ple_prefetch(prompt, from, want);
+                ple_until = want;
+            }
+        }
         if (p36_engine_uses_vulkan_runtime(s->engine)) {
             ok = p36_forward_tokens_vulkan(s, prompt->v + i, (uint32_t)n,
                                            (uint32_t)i, compute_logits);
@@ -161,6 +267,18 @@ static int p36_session_prefill_range(p36_session *s, const p36_tokens *prompt, i
         if (s->progress) s->progress(s->progress_ud, "prefill_chunk", i, prompt->len);
         if (s->display_progress) s->display_progress(s->display_progress_ud, "prefill_chunk", i, prompt->len);
     }
+#ifndef P36_NO_GPU
+    if (pf_prof) {
+        char label[96];
+        p36_gpu_synchronize();
+        struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts);
+        double ms = ((double)ts.tv_sec + (double)ts.tv_nsec * 1e-9 - pf_t0) * 1e3;
+        snprintf(label, sizeof(label), "prefill tokens=%d start=%d chunk=%u wall_ms=%.1f",
+                 prompt->len - start, start,
+                 pf_chunk ? pf_chunk : ((p36_vulkan_runtime *)s->runtime)->prefill_cap, ms);
+        p36_gpu_prof_report(label);
+    }
+#endif
     return 0;
 }
 

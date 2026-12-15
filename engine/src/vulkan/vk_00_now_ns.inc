@@ -252,6 +252,7 @@ typedef struct {
     p36_vk_kernel rms_norm_rope_kv_quant;
     p36_vk_kernel top2;
     p36_vk_kernel argmax_rows;
+    p36_vk_kernel argmax_rows_vals;
     p36_vk_kernel logits_penalize_rows;
     p36_vk_kernel spec_logits_pack;
     p36_vk_kernel topk8;
@@ -630,7 +631,7 @@ static uint64_t p36_vk_prof_record_ns;
 enum {
     /* 32k timed dispatches: enough to cover a decode window, not just prefill. */
     P36_VK_PROF_QUERY_CAP = 65536,
-    P36_VK_PROF_KERNEL_CAP = 64,
+    P36_VK_PROF_KERNEL_CAP = 256,
     P36_VK_PROF_OP_CAP = 128,
     P36_VK_PROF_SHAPE_CAP = 32,
 };
