@@ -786,6 +786,27 @@ static bool p36_forward_full_attn_vulkan_model(p36_vulkan_runtime *rt,
         !p36_vulkan_prepare_attn_heads(rt->attn_q, rt->attn_qg, m, l->attn_q_norm,
                                        P36_N_HEAD_DIM * 2u, P36_N_HEAD,
                                        rope_pos0, n_tok, positions, quality)) return false;
+    /* HR_KVTIER (core_12): ring + cold slots instead of one KV row per position */
+    bool hr_tier = hrt_on() && !rt->clover_preview &&
+                   ((il < P36_N_LAYER && cache == &rt->full[il]) ||
+                    (il == P36_N_LAYER && cache == &rt->mtp_full && !getenv("HR_KVTIER_NO_MTP")));
+    uint32_t hr_li = 0;
+    if (hr_tier) {
+        if (positions || rope_pos0 != pos0 || quality ||
+            cache->type_k != P36_KV_CACHE_Q8_0 || cache->type_v != P36_KV_CACHE_Q4_0) {
+            fprintf(stderr, "HR_KVTIER: unsupported forward (needs the plain q8/q4 text path)\n");
+            return false;
+        }
+        if (!hrt.n_layers && !hrt_init(rt, rt->prefill_cap)) return false;
+        hr_tier = hrt.state == 2 && hrt.n_layers != 0;
+    }
+    if (hr_tier) {
+        while (hr_li < hrt.n_layers && hrt.il_of[hr_li] != il) hr_li++;
+        if (hr_li >= hrt.n_layers || (pos0 + n_tok > 4u * hrt.R && cache->cap < hrt_rows())) return false;
+        if (hr_li == 0 && !hrt_forward_begin(rt, pos0, n_tok)) return false;
+        /* below the ring size the cache is the production cache (row == position), grown on demand */
+        p36_hr_tier_ring_rows = cache->cap >= 4u * hrt.R ? 4u * hrt.R : 0u;
+    }
     {
         const char *env = getenv("P36_VK_NORM_ROPE_KV");
         bool fused_kv = !positions && rope_pos0 == pos0 && !quality &&
@@ -815,6 +836,7 @@ static bool p36_forward_full_attn_vulkan_model(p36_vulkan_runtime *rt,
                        cache->k_row_bytes, cache->v_row_bytes)) {
             /* Fused quantized KV store succeeded */
         } else {
+            if (hr_tier) { p36_hr_tier_ring_rows = 0; return false; }
             if (!p36_vulkan_prepare_attn_heads(rt->attn_k, rt->attn_k, m, l->attn_k_norm,
                                                P36_N_HEAD_DIM, P36_N_HEAD_KV,
                                                rope_pos0, n_tok, positions,
@@ -830,6 +852,7 @@ static bool p36_forward_full_attn_vulkan_model(p36_vulkan_runtime *rt,
                                               cache->v_row_bytes)) return false;
         }
     }
+    p36_hr_tier_ring_rows = 0;
     if (rt->clover_preview) p36_gpu_set_attn_bidirectional(true);
     bool qsa_active = (g_p36_shape.variant == P36_VARIANT_QWEN4EXP &&
                        rt->qsa_max_blocks > 0u &&
@@ -878,15 +901,46 @@ static bool p36_forward_full_attn_vulkan_model(p36_vulkan_runtime *rt,
         if (kv_only) {
             /* pooled index keys and kraw_tail are updated: done */
         } else if (attn_ok && qsa_need_sparse) {
+            bool hr_synced = false;
+            /* while nothing has left the ring (slot == block for every block) the production selection is exact:
+             * the tier costs nothing until the context outgrows the ring, then it takes over without a new prefill */
+            const bool hr_sel = hr_tier && hrt.ring_lo > 0u;
+            if (hr_sel) {
+                hrt_layer_bind(hr_li, pos0, n_tok);
+                if ((n_tok > P36_MTP_MAX_DRAFT && hrt.sync_pf) || hrt.det) {
+                    /* prefill chunk (or test switch): per score batch wish list -> fetch -> selection, scores once */
+                    hrt.cb_rt = rt; hrt.cb_li = hr_li;
+                    p36_hr_tier_batch_cb = hrt_batch_cb;
+                    hr_synced = true;
+                }
+            } else if (il < P36_N_LAYER && !hr_tier) {
+                /* HR_QSA_CORE=K[,TAU]: core selection alone (all KV resident) */
+                static int hr_core_init = 0; static unsigned hr_core_k = 0; static float hr_core_tau = 0.0f;
+                if (!hr_core_init) {
+                    const char *ce = getenv("HR_QSA_CORE");
+                    hr_core_init = 1;
+                    if (ce && sscanf(ce, "%u,%f", &hr_core_k, &hr_core_tau) < 1) hr_core_k = 0;
+                    if (hr_core_k > 512u) hr_core_k = 0;
+                }
+                p36_hr_core_k = hr_core_k; p36_hr_core_tau = hr_core_tau;
+            }
+            if (attn_ok) {
             attn_ok = p36_gpu_qsa_select_and_attn_tensor(
-                          rt->attn_out, rt->qsa_scores, rt->qsa_sel_blk,
-                          rt->qsa_q, rt->qsa_kpool_q8[il], rt->qsa_kpool_sc[il],
-                          rt->attn_q, rt->attn_qg, cache->k, cache->v,
-                          pos0, n_tok, rt->qsa_max_blocks,
-                          P36_N_HEAD, P36_N_HEAD_KV, P36_N_HEAD_DIM,
-                          cache->type_k, cache->type_v,
-                          cache->k_row_bytes, cache->v_row_bytes,
-                          rt->qsa_split_verify ? 1u : 0u) != 0;
+                              rt->attn_out, rt->qsa_scores, rt->qsa_sel_blk,
+                              rt->qsa_q, rt->qsa_kpool_q8[il], rt->qsa_kpool_sc[il],
+                              rt->attn_q, rt->attn_qg, cache->k, cache->v,
+                              pos0, n_tok, rt->qsa_max_blocks,
+                              P36_N_HEAD, P36_N_HEAD_KV, P36_N_HEAD_DIM,
+                              cache->type_k, cache->type_v,
+                              cache->k_row_bytes, cache->v_row_bytes,
+                              rt->qsa_split_verify ? 1u : 0u) != 0;
+            }
+            if (hr_sel) {
+                if (!hr_synced) hrt.L[hr_li].want_rows = n_tok;
+                hrt_layer_unbind();
+            } else {
+                p36_hr_core_k = 0; p36_hr_core_tau = 0.0f;
+            }
         } else if (attn_ok) {
             attn_ok = p36_gpu_attn_decode_tensor(rt->attn_out, rt->attn_q, rt->attn_qg,
                                                  cache->k, cache->v, rt->scores,
@@ -1384,6 +1438,208 @@ static void p36_qwen4_ple_rows(const p36_session *s, const int *tokens, uint32_t
     }
 }
 
+/* HR_SD_DUMP=<file> (optional HR_SD_DUMP_SWITCH=F, HR_SD_DEPTH=3..7) - self-distillation data for the
+ * drafter, written during normal decode cycles (see hr_sd_* in core_19).  While active the margin gate is ignored so
+ * every cycle drafts the full chain; verification is unchanged, greedy output stays identical. */
+static int hr_sd_on(void) {
+    static int init, on;
+    static const char *sw;
+    if (!init) {
+        const char *e = getenv("HR_SD_DUMP");
+        init = 1;
+        on = e && e[0];
+        sw = getenv("HR_SD_DUMP_SWITCH");
+        if (sw && !sw[0]) sw = NULL;
+    }
+    return on && (!sw || access(sw, F_OK) == 0);
+}
+static FILE *hr_sd_fp;
+static uint32_t hr_sd_req, hr_sd_last_pos;
+static p36_vulkan_runtime *hr_sd_rt;
+static p36_gpu_tensor *hr_sd_chk_x;      /* v2 checkpoint: draft state after fc + embedding add */
+static int hr_sd_chk_left = -1;
+static int hr_sd_depth(void) {
+    static int d = -1;
+    if (d < 0) { const char *e = getenv("HR_SD_DEPTH"); d = e ? atoi(e) : 3; if (d < 3) d = 3; if (d > 7) d = 7; }
+    return d;
+}
+/* HR_SD_V2=1: additionally "SDH1" (target residual h per position: prompt rows and committed rows), "SDG1" (draft
+ * layer output state per in-window draft) and checkpoints "SDX1"/"SDI1" for the first HR_SD_CHK drafts (default 3000).
+ * Each: tag, u32 req, u32 pos, i32 aux (token or depth), f16[8192]. */
+static int hr_sd_v2(void) {
+    static int v = -1;
+    if (v < 0) {
+        const char *e = getenv("HR_SD_V2"), *c = getenv("HR_SD_CHK");
+        v = e && e[0] == '1';
+        hr_sd_chk_left = v ? (c ? atoi(c) : 3000) : 0;
+    }
+    return v;
+}
+static bool hr_sd_file(void) {
+    if (!hr_sd_fp) {
+        hr_sd_fp = fopen(getenv("HR_SD_DUMP"), "ab");
+        if (hr_sd_fp) setvbuf(hr_sd_fp, NULL, _IOFBF, 1 << 20);
+    }
+    return hr_sd_fp != NULL;
+}
+static bool hr_sd_open(uint32_t start_pos) {
+    if (!hr_sd_file()) return false;
+    if (start_pos != hr_sd_last_pos) hr_sd_req++;   /* not the continuation of the last dumped cycle: new request */
+    hr_sd_last_pos = start_pos;
+    return true;
+}
+static void hr_sd_w8192(const char *tag, uint32_t pos, int aux, const p36_gpu_tensor *t) {
+    enum { N = 8192 };   /* 4 streams x 2048 */
+    static float f[N];
+    static uint16_t h[N];
+    const int32_t a = aux;
+    if (!hr_sd_fp || !t || !p36_gpu_tensor_read(t, 0, f, sizeof(f))) return;
+    for (uint32_t i = 0; i < N; i++) h[i] = p36_f32_to_f16(f[i]);
+    fwrite(tag, 1, 4, hr_sd_fp); fwrite(&hr_sd_req, 4, 1, hr_sd_fp); fwrite(&pos, 4, 1, hr_sd_fp); fwrite(&a, 4, 1, hr_sd_fp);
+    fwrite(h, 2, N, hr_sd_fp);
+}
+/* n rows of 4-stream residuals (rows[t] belongs to tokens[t] at pos0 + t) */
+static void hr_sd_rows(const p36_gpu_tensor *rows, const int *tokens, uint32_t pos0, uint32_t n) {
+    enum { N = 8192 };   /* 4 streams x 2048 */
+    if (!n || !hr_sd_file()) return;
+    float *f = malloc((size_t)n * N * sizeof(float));
+    uint16_t *h = malloc((size_t)N * sizeof(uint16_t));
+    if (f && h && p36_gpu_tensor_read(rows, 0, f, (uint64_t)n * N * sizeof(float))) {
+        for (uint32_t t = 0; t < n; t++) {
+            const uint32_t pos = pos0 + t;
+            const int32_t tok = tokens[t];
+            for (uint32_t i = 0; i < N; i++) h[i] = p36_f32_to_f16(f[(size_t)t * N + i]);
+            fwrite("SDH1", 1, 4, hr_sd_fp); fwrite(&hr_sd_req, 4, 1, hr_sd_fp); fwrite(&pos, 4, 1, hr_sd_fp); fwrite(&tok, 4, 1, hr_sd_fp);
+            fwrite(h, 2, N, hr_sd_fp);
+        }
+    }
+    free(f); free(h);
+}
+/* HR_KICK=1 (optional HR_KICK_SWITCH=F) - submit the open batch early at two points where the host
+ * still has work to record while the GPU would otherwise idle: after the first dispatches of an MTP draft and
+ * before the PLE fetch of a verify window.  Timing only, values unchanged. */
+static int hr_kick_on(void) {
+    static int init, on;
+    static const char *sw;
+    if (!init) {
+        const char *e = getenv("HR_KICK");
+        init = 1;
+        on = e && e[0] == '1';
+        sw = getenv("HR_KICK_SWITCH");
+        if (sw && !sw[0]) sw = NULL;
+        if (on) fprintf(stderr, "p36: HR_KICK=1%s\n", sw ? " (switch file)" : "");
+    }
+    return on && (!sw || access(sw, F_OK) == 0);
+}
+
+/* HR_PLE_PREFETCH=N (optional HR_PLE_PREFETCH_SWITCH=F: mode = first digit in file F, off when
+ * F is missing) - bring in the PLE pages (and the embedding row) of verify token t as soon as the token is
+ * known, i.e. while the draft chain still runs, instead of after the last draft with the GPU idle.
+ *   1: madvise(WILLNEED) per row + submit the open batch before the fetch (layer 0 overlaps);  3: same without
+ *   that submit;  2/4: like 1/3, but 8 helper threads touch the pages (parallel page faults; the fetch
+ * itself also queues its rows first, so a window never faults 64 pages one after another).
+ * Values are unchanged in every mode.  HR_PLE_TRACE=F appends the row ids fetched (u64). */
+static int hr_ple_prefetch_on(void) {
+    static int init, on, cur;
+    static const char *sw;
+    static double last;
+    if (!init) {
+        const char *e = getenv("HR_PLE_PREFETCH");
+        init = 1;
+        on = e && e[0] >= '1' && e[0] <= '9' ? e[0] - '0' : 0;
+        sw = getenv("HR_PLE_PREFETCH_SWITCH");
+        if (sw && !sw[0]) sw = NULL;
+        cur = sw ? 0 : on;
+        if (on) fprintf(stderr, "p36: HR_PLE_PREFETCH=%d%s\n", on, sw ? " (switch file)" : "");
+    }
+    if (!on || !sw) return on;
+    const double now = p36_now_sec();
+    if (now - last > 0.02) {
+        last = now;
+        cur = 0;
+        FILE *f = fopen(sw, "rb");
+        if (f) {
+            int c = fgetc(f);
+            cur = (c >= '0' && c <= '9') ? c - '0' : on;
+            fclose(f);
+        }
+    }
+    return cur;
+}
+
+enum { HR_TOUCH_Q = 4096, HR_TOUCH_THREADS = 8 };
+static struct {
+    pthread_mutex_t mu;
+    pthread_cond_t cv;
+    const volatile uint8_t *q[HR_TOUCH_Q];
+    unsigned head, tail;
+    int started;
+} hr_touch = { PTHREAD_MUTEX_INITIALIZER, PTHREAD_COND_INITIALIZER, {0}, 0, 0, 0 };
+static volatile unsigned hr_touch_sink;
+
+static void *hr_touch_main(void *arg) {
+    (void)arg;
+    for (;;) {
+        pthread_mutex_lock(&hr_touch.mu);
+        while (hr_touch.head == hr_touch.tail) pthread_cond_wait(&hr_touch.cv, &hr_touch.mu);
+        const volatile uint8_t *p = hr_touch.q[hr_touch.head % HR_TOUCH_Q];
+        hr_touch.head++;
+        pthread_mutex_unlock(&hr_touch.mu);
+        hr_touch_sink += *p;
+    }
+    return NULL;
+}
+
+/* Queue the pages of [a, a+bytes) for a helper touch. */
+static void hr_touch_range(uintptr_t a, uint64_t bytes) {
+    const uintptr_t page = (uintptr_t)sysconf(_SC_PAGESIZE);
+    pthread_mutex_lock(&hr_touch.mu);
+    if (!hr_touch.started) {
+        hr_touch.started = 1;
+        for (int i = 0; i < HR_TOUCH_THREADS; i++) {
+            pthread_t th;
+            if (pthread_create(&th, NULL, hr_touch_main, NULL) == 0) pthread_detach(th);
+        }
+    }
+    for (uintptr_t p = a & ~(page - 1u); p < a + bytes; p += page) {
+        if (hr_touch.tail - hr_touch.head >= HR_TOUCH_Q) break;
+        hr_touch.q[hr_touch.tail % HR_TOUCH_Q] = (const volatile uint8_t *)(p < a ? a : p);
+        hr_touch.tail++;
+        pthread_cond_signal(&hr_touch.cv);
+    }
+    pthread_mutex_unlock(&hr_touch.mu);
+}
+
+static void hr_ple_prefetch(const p36_session *s, const int *tokens, uint32_t t, uint32_t pos0) {
+    const p36_qwen4_weights *q = &g_p36_qwen4;
+    const p36_tensor *tab = q->ple_table;
+    const int mode = tab ? hr_ple_prefetch_on() : 0;
+    if (!mode) return;
+    uint64_t rows[P36_Q4_PLE_HEADS];
+    const uint64_t row_bytes = tab->bytes / tab->dim[1];
+    const uintptr_t page = (uintptr_t)sysconf(_SC_PAGESIZE);
+    p36_qwen4_ple_rows(s, tokens, t, pos0, rows);
+    for (uint32_t h = 0; h < P36_Q4_PLE_HEADS; h++) {
+        uintptr_t a = (uintptr_t)(q->ple_model.map + tab->abs_offset + rows[h] * row_bytes);
+        if (mode == 2 || mode == 4) hr_touch_range(a, row_bytes);
+        else {
+            uintptr_t a0 = a & ~(page - 1u);
+            madvise((void *)a0, (a + row_bytes) - a0, MADV_WILLNEED);
+        }
+    }
+    const p36_engine *e = s->engine;
+    const p36_tensor *te = e->weights.token_embd;
+    if (te && tokens[t] >= 0 && tokens[t] < (int)P36_N_VOCAB) {
+        const uint64_t rb = te->bytes / P36_N_VOCAB;
+        uintptr_t a = (uintptr_t)(e->model.map + te->abs_offset + (uint64_t)tokens[t] * rb);
+        if (mode == 2 || mode == 4) hr_touch_range(a, rb);
+        else {
+            uintptr_t a0 = a & ~(page - 1u);
+            madvise((void *)a0, (a + rb) - a0, MADV_WILLNEED);
+        }
+    }
+}
+
 /* Layer-1 PLE: gather 16 table rows per token on the CPU (the 10.7 GiB table
  * never leaves the page cache), project to key/value on the GPU, then the
  * gate + dilated conv kernel adds into every residual stream. */
@@ -1450,11 +1706,27 @@ static bool p36_qwen4_ple_vulkan(p36_session *s, p36_vulkan_runtime *rt,
             uintptr_t a = (uintptr_t)(q->ple_model.map + tab->abs_offset +
                                       rows[(uint64_t)t * P36_Q4_PLE_HEADS + h] * row_bytes);
             uintptr_t a0 = a & ~(page - 1u);
-            madvise((void *)a0, (a + row_bytes) - a0, MADV_WILLNEED);
+            if (n_tok <= 16u && (hr_ple_prefetch_on() & ~1) != 0 && (hr_ple_prefetch_on() == 2 || hr_ple_prefetch_on() == 4)) hr_touch_range(a, row_bytes);
+            else madvise((void *)a0, (a + row_bytes) - a0, MADV_WILLNEED);
         }
     }
+    static int hr_prof = -1;
+    static FILE *hr_trace;
+    if (hr_prof < 0) {
+        const char *pe = getenv("HR_CYCPROF"), *tr = getenv("HR_PLE_TRACE");
+        hr_prof = pe && pe[0] == '2';
+        if (tr && tr[0]) hr_trace = fopen(tr, "ab");
+    }
+    if (hr_trace && n_tok <= 16u) fwrite(rows, sizeof(uint64_t), (size_t)n_tok * P36_Q4_PLE_HEADS, hr_trace);
+    {
+        const int hr_m = n_tok <= 16u ? hr_ple_prefetch_on() : 0;
+        if (hr_m == 1 || hr_m == 2 || (n_tok <= 16u && hr_kick_on())) (void)p36_gpu_kick();   /* layer 0 runs during the fetch */
+    }
+    const double hr_t1 = hr_prof ? p36_now_sec() : 0.0;
     p36_qwen4_ple_fetch_ctx fctx = { rows, emb };
     p36_parallel_for_rows(n_tok, 8, e->n_threads, p36_qwen4_ple_fetch_worker, &fctx);
+    if (hr_prof && n_tok <= 16u)
+        fprintf(stderr, "p36: ple t=%.6f n=%u fetch=%.3f\n", hr_t1, n_tok, (p36_now_sec() - hr_t1) * 1e3);
     free(rows);
     bool ok = p36_gpu_tensor_write(stage, 0, emb, (uint64_t)n_tok * e_dim * sizeof(float));
     free(emb);
@@ -1474,6 +1746,52 @@ static bool p36_qwen4_ple_vulkan(p36_session *s, p36_vulkan_runtime *rt,
                                      (9u + n_tok) * P36_Q4_HC * P36_N_EMBD) != 0;
     }
     return ok;
+}
+
+/* HR_DRAFT_CORR=<file> (optional HR_DRAFT_CORR_SWITCH=F) - trained per-depth correction of the draft head
+ * input, m' = m + Delta_d m + b_d, applied before FlashHead.  File "HRD2": u32 dim, u32 n_depths, then per depth
+ * Delta f16 [2048 out][2048 in] and b f32 [2048] (trainer not included).  hr_mtp_depth is set by the decode
+ * cycle (1 = first draft); 0 or a depth beyond the file: no correction.  The verifier is untouched. */
+static int hr_mtp_depth;
+static struct { int state; uint32_t n; int32_t id[8]; p36_gpu_tensor *tmp, *bias[8]; const char *sw; } hr_dc = { -1, 0, {0}, NULL, {0}, NULL };
+static bool hr_draft_corr_apply(p36_gpu_tensor *m) {
+    if (hr_dc.state == 0) return true;
+    if (hr_dc.state < 0) {
+        hr_dc.state = 0;
+        const char *path = getenv("HR_DRAFT_CORR");
+        if (!path || !path[0]) return true;
+        const uint32_t d = P36_N_EMBD;
+        const size_t per = (size_t)d * d * 2u + (size_t)d * 4u;
+        FILE *f = fopen(path, "rb");
+        uint8_t hd[12];
+        bool ok = f && fread(hd, 1, 12, f) == 12 && !memcmp(hd, "HRD2", 4) && *(const uint32_t *)(hd + 4) == d;
+        uint32_t n = ok ? *(const uint32_t *)(hd + 8) : 0u;
+        if (n > 8u) n = 8u;
+        uint8_t *buf = ok ? malloc(per) : NULL;
+        hr_dc.tmp = p36_gpu_tensor_alloc((uint64_t)d * sizeof(float));
+        for (uint32_t k = 0; ok && buf && hr_dc.tmp && k < n; k++) {
+            ok = fread(buf, 1, per, f) == per;
+            if (!ok) break;
+            hr_dc.id[k] = p36_gpu_bcq_register_dense(buf, (uint64_t)d * d * 2u, 16u, d, d, 0u, 0u, 1u, 0u, false);
+            hr_dc.bias[k] = p36_gpu_tensor_alloc((uint64_t)d * sizeof(float));
+            ok = hr_dc.id[k] >= 0 && hr_dc.bias[k] &&
+                 p36_gpu_tensor_write(hr_dc.bias[k], 0, buf + (size_t)d * d * 2u, (uint64_t)d * 4u);
+            if (ok) hr_dc.n = k + 1u;
+        }
+        free(buf);
+        if (f) fclose(f);
+        hr_dc.sw = getenv("HR_DRAFT_CORR_SWITCH");
+        if (hr_dc.sw && !hr_dc.sw[0]) hr_dc.sw = NULL;
+        fprintf(stderr, "p36: HR_DRAFT_CORR %s: %u depth(s) loaded%s\n", path, hr_dc.n, hr_dc.sw ? " (switch file)" : "");
+        if (hr_dc.n == 0u) return true;
+        hr_dc.state = 1;
+    }
+    if (hr_mtp_depth < 1 || (uint32_t)hr_mtp_depth > hr_dc.n) return true;
+    if (hr_dc.sw && access(hr_dc.sw, F_OK) != 0) return true;
+    const uint32_t k = (uint32_t)hr_mtp_depth - 1u;
+    return p36_gpu_bcq_dense_tensor(hr_dc.tmp, m, hr_dc.id[k], 1u) &&
+           p36_gpu_add_tensor(m, m, hr_dc.tmp, P36_N_EMBD) &&
+           p36_gpu_add_tensor(m, m, hr_dc.bias[k], P36_N_EMBD);
 }
 
 static bool p36_qwen4_mtp_forward_slice(p36_session *s, const int *tokens,
@@ -1522,6 +1840,11 @@ static bool p36_qwen4_mtp_forward_slice(p36_session *s, const int *tokens,
         !p36_gpu_qwen4_mtp_add_tensor(rt->q4_mtp_x, rt->q4_mtp_e_proj, n_tok)) {
         return false;
     }
+    if (n_tok == 1u && need_logits && hr_sd_on() && hr_sd_v2() && hr_sd_chk_left > 0) {
+        if (!hr_sd_chk_x) hr_sd_chk_x = p36_gpu_tensor_alloc((uint64_t)hc_dim * sizeof(float));
+        if (hr_sd_chk_x) (void)p36_gpu_tensor_copy(hr_sd_chk_x, 0, rt->q4_mtp_x, 0, (uint64_t)hc_dim * sizeof(float));
+    }
+    if (n_tok == 1u && need_logits && hr_kick_on()) (void)p36_gpu_kick();   /* GPU starts while the rest is recorded */
 
     if (!p36_qwen4_mix_vulkan_into(e, rt, rt->q4_mtp_x, rt->norm,
                                    mql->hc_attn_norm, mql->hc_attn_down_inject,
@@ -1563,6 +1886,8 @@ static bool p36_qwen4_mtp_forward_slice(p36_session *s, const int *tokens,
         return false;
     }
 
+    if (!hr_draft_corr_apply(rt->mtp_head)) return false;
+
     /* BCQ-native FlashHead fast path (~0.12 ms vs ~1.6 ms full lm_head, 0 quality loss) */
     const char *fh_dis = getenv("P36_FH_DISABLE");
     if (p36_gpu_bcq_has_flashhead() && (!fh_dis || fh_dis[0] != '1')) {
@@ -1571,6 +1896,24 @@ static bool p36_qwen4_mtp_forward_slice(p36_session *s, const int *tokens,
         if (tp && tp[0]) {
             long v = strtol(tp, NULL, 10);
             if (v >= 1 && v <= 64) top_p = (uint32_t)v;
+        }
+        {
+            /* HR_FH_ROUTER_SWITCH=F router only while F exists (no switch: always when loaded);
+             * HR_FH_TOPP_ALT=N with HR_FH_TOPP_SWITCH=F: top_p N while F exists (A/B in one process). */
+            static int init;
+            static const char *rsw, *tsw;
+            static uint32_t talt;
+            if (!init) {
+                init = 1;
+                rsw = getenv("HR_FH_ROUTER_SWITCH"); if (rsw && !rsw[0]) rsw = NULL;
+                tsw = getenv("HR_FH_TOPP_SWITCH"); if (tsw && !tsw[0]) tsw = NULL;
+                const char *ta = getenv("HR_FH_TOPP_ALT");
+                long v = ta ? strtol(ta, NULL, 10) : 0;
+                talt = (v >= 1 && v <= 64) ? (uint32_t)v : 0u;
+            }
+            if (p36_gpu_bcq_fh_router_ready())
+                p36_gpu_bcq_fh_use_router(!rsw || access(rsw, F_OK) == 0);
+            if (tsw && talt && access(tsw, F_OK) == 0) top_p = talt;
         }
         if (rt->q4_mtp_fh_want_topk) {
             int n = p36_gpu_bcq_flashhead_topk(rt->mtp_head, top_p,
@@ -1586,6 +1929,7 @@ static bool p36_qwen4_mtp_forward_slice(p36_session *s, const int *tokens,
         float margin = 0.0f;
         if (!p36_gpu_bcq_flashhead_top2(rt->mtp_head, top_p, &t1, &t2, &margin)) return false;
         rt->q4_mtp_fh_top1 = t1;
+        rt->q4_mtp_fh_top2 = t2;
         rt->q4_mtp_fh_margin = margin;
         rt->q4_mtp_fh_valid = (t1 >= 0);
         return true;
@@ -1610,6 +1954,7 @@ static bool p36_qwen4_mtp_prefill_kv(p36_session *s, const int *tokens,
     p36_vulkan_runtime *rt = (p36_vulkan_runtime *)s->runtime;
     const uint32_t hc_dim = P36_Q4_HC * P36_N_EMBD;
     const uint64_t row_b = (uint64_t)hc_dim * sizeof(float);
+    if (hr_sd_on() && hr_sd_v2()) hr_sd_rows(h_rows, tokens, pos0, n_tok);   /* prompt / copy-run rows */
     const uint32_t mcap = rt->prefill_cap < 64u ? rt->prefill_cap : 64u;
     for (uint32_t off = 0; off < n_tok; off += mcap) {
         uint32_t sn = n_tok - off;
@@ -2586,6 +2931,22 @@ static bool p36_vulkan_verify_suffix_forward(p36_session *s,
     return fwd;
 }
 
+/* HR_REJLOG=1 (optional HR_REJLOG_SWITCH=F) - per-cycle draft/accept log for the rejection taxonomy;
+ * the verifier then also reads each row's top-2 logit values (hr_tv). */
+static int32_t hr_tv[4 * P36_MTP_MAX_DRAFT];
+static uint32_t hr_tv_n;
+static int hr_rejlog_on(void) {
+    static int init, on;
+    static const char *sw;
+    if (!init) {
+        const char *e = getenv("HR_REJLOG");
+        init = 1;
+        on = e && e[0] == '1';
+        sw = getenv("HR_REJLOG_SWITCH");
+        if (sw && !sw[0]) sw = NULL;
+    }
+    return on && (!sw || access(sw, F_OK) == 0);
+}
 static bool p36_vulkan_verify_suffix_tops(p36_session *s,
                                           const int *tokens,
                                           uint32_t n_tok,
@@ -2607,8 +2968,22 @@ static bool p36_vulkan_verify_suffix_tops(p36_session *s,
     if (p36_gpu_spec_verify_tops(rt->logits, rt->spec_tops, rt->spec_logits,
                                  n_tok, P36_N_VOCAB)) {
         int32_t tops[2 * P36_MTP_MAX_DRAFT];
+        static p36_gpu_tensor *hr_vals_t;
+        const bool hr_rj = hr_rejlog_on() || hr_sd_on();
+        bool hr_vals = false;
+        hr_tv_n = 0u;
+        if (hr_rj) {
+            if (!hr_vals_t) hr_vals_t = p36_gpu_tensor_alloc((uint64_t)P36_MTP_MAX_DRAFT * 4u * sizeof(int32_t));
+            hr_vals = hr_vals_t && p36_gpu_spec_verify_tops_vals(hr_vals_t, rt->spec_logits, n_tok, P36_N_VOCAB);
+        }
         if (!p36_gpu_tensor_read(rt->spec_tops, 0, tops,
                                  (uint64_t)n_tok * 2u * sizeof(int32_t))) return false;
+        if (hr_vals) {
+            int32_t tv[4 * P36_MTP_MAX_DRAFT];
+            if (p36_gpu_tensor_read(hr_vals_t, 0, tv, (uint64_t)n_tok * 4u * sizeof(int32_t))) {
+                if (hr_rj) { memcpy(hr_tv, tv, (size_t)n_tok * 4u * sizeof(int32_t)); hr_tv_n = n_tok; }
+            }
+        }
         if (timed) {
             struct timespec now;
             clock_gettime(CLOCK_MONOTONIC, &now);

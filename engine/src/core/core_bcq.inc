@@ -2009,6 +2009,20 @@ static const uint32_t hr_arena[40]={1776074752,0,0,0,0,0,1713324032,0,0,0,0,0,20
             free(mf.tensors);
             return false;
         }
+        /* HR_FH_ROUTER=<file> raw f16 [C][2048] trained FlashHead cluster router,
+         * used while HR_FH_ROUTER_SWITCH (if set) exists. Registered after every weight upload in its own
+         * buffer (the loan arena is planned to the byte). Without HR_FH_ROUTER: unchanged. */
+        const char *rp = mf.has_fh ? getenv("HR_FH_ROUTER") : NULL;
+        if (rp && rp[0]) {
+            const size_t rbytes = (size_t)mf.fh_n_clusters * P36_N_EMBD * 2u;
+            FILE *rf = fopen(rp, "rb");
+            uint8_t *rb2 = malloc(rbytes);
+            const bool rok = rf && rb2 && fread(rb2, 1, rbytes, rf) == rbytes && fgetc(rf) == EOF &&
+                             p36_gpu_bcq_register_fh_router(rb2, mf.fh_n_clusters, P36_N_EMBD);
+            if (rf) fclose(rf);
+            free(rb2);
+            fprintf(stderr, "p36: HR_FH_ROUTER %s: %s\n", rp, rok ? "loaded" : "FAILED (centroids only)");
+        }
         fprintf(stderr, "p36: BCQ model loaded: %s (%.2f GiB GPU weights + %.1f MiB raw arena in %.2fs)\n",
                 e->model.bcq_model_name,
                 (double)total_gpu_bytes / 1073741824.0,

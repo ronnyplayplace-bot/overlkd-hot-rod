@@ -29,6 +29,17 @@ static p36_vk_kernel p36_vk_qsa_pool_qrope;
 static p36_vk_kernel p36_vk_qsa_score_m1;
 static p36_vk_kernel p36_vk_qsa_score_m8;
 static p36_vk_kernel p36_vk_qsa_topk;
+/* HR_KVTIER / HR_QSA_CORE (lab switches, see core_12 "KV tier"): all 0 / NULL = production path */
+static p36_vk_kernel p36_vk_qsa_corecut, p36_vk_qsa_tier_cand, p36_vk_qsa_tier_pick, p36_vk_qsa_attn_sparse_tier, p36_vk_qsa_attn_pf_gqa8_tier;
+uint32_t p36_hr_core_k = 0;               /* plain core cut: keep the K best block scores */
+float p36_hr_core_tau = 0.0f;             /* ... plus every score >= tau * best */
+uint32_t p36_hr_tier_ring_blocks = 0;     /* tier: KV slots [0, ring) hold block % ring, cold slots follow */
+uint32_t p36_hr_tier_band = 0;            /* tier: wish list = the band best blocks per row */
+/* tier, prefill: called between candidates and selection of a chunk (vk mutex released) */
+void (*p36_hr_tier_batch_cb)(uint32_t t0, uint32_t n) = NULL;
+uint32_t p36_hr_tier_ring_lo = 0;         /* tier: blocks >= ring_lo are in the ring, older ones in the cold table */
+p36_gpu_tensor *p36_hr_tier_tab = NULL;   /* u32 per block: slot or 0xffffffff */
+p36_gpu_tensor *p36_hr_tier_want = NULL;  /* u32 [n_tok][512]: wish list of this layer */
 static p36_vk_kernel p36_vk_qsa_attn_sparse;
 static p36_vk_kernel p36_vk_qsa_attn_pf_gqa8;
 static p36_vk_kernel p36_vk_q4_mtp_add;
@@ -48,6 +59,11 @@ static void p36_vk_qwen4_init_kernels_unlocked(void) {
     p36_vk_qsa_score_m1    = P36_VK_KERNEL("vulkan/qsa_score_m1.spv", 4, 32, 1u << 3);
     p36_vk_qsa_score_m8    = P36_VK_KERNEL("vulkan/qsa_score_m8.spv", 4, 32, 1u << 3);
     p36_vk_qsa_topk        = P36_VK_KERNEL("vulkan/qsa_topk.spv", 2, 16, 1u << 1);
+    p36_vk_qsa_corecut     = P36_VK_KERNEL("vulkan/qsa_corecut.spv", 2, 32, 1u << 0);
+    p36_vk_qsa_tier_cand   = P36_VK_KERNEL("vulkan/qsa_tier_cand.spv", 2, 32, 1u << 1);
+    p36_vk_qsa_tier_pick   = P36_VK_KERNEL("vulkan/qsa_tier_pick.spv", 3, 24, 1u << 2);
+    p36_vk_qsa_attn_sparse_tier  = P36_VK_KERNEL("vulkan/qsa_attn_sparse_tier.spv", 6, 48, 1u << 5);
+    p36_vk_qsa_attn_pf_gqa8_tier = P36_VK_KERNEL("vulkan/qsa_attn_pf_gqa8_tier.spv", 6, 48, 1u << 5);
     p36_vk_qsa_attn_sparse = P36_VK_KERNEL("vulkan/qsa_attn_sparse.spv", 6, 48, 1u << 5);
     p36_vk_qsa_attn_pf_gqa8 = P36_VK_KERNEL("vulkan/qsa_attn_pf_gqa8.spv", 6, 48, 1u << 5);
     p36_vk_q4_mtp_add      = P36_VK_KERNEL("vulkan/qwen4_mtp_add.spv", 2, 8, 1u << 0);
@@ -67,6 +83,11 @@ static void p36_vk_qwen4_cleanup_unlocked(void) {
     p36_vk_kernel_destroy(&p36_vk_qsa_score_m1);
     p36_vk_kernel_destroy(&p36_vk_qsa_score_m8);
     p36_vk_kernel_destroy(&p36_vk_qsa_topk);
+    p36_vk_kernel_destroy(&p36_vk_qsa_corecut);
+    p36_vk_kernel_destroy(&p36_vk_qsa_tier_cand);
+    p36_vk_kernel_destroy(&p36_vk_qsa_tier_pick);
+    p36_vk_kernel_destroy(&p36_vk_qsa_attn_sparse_tier);
+    p36_vk_kernel_destroy(&p36_vk_qsa_attn_pf_gqa8_tier);
     p36_vk_kernel_destroy(&p36_vk_qsa_attn_sparse);
     p36_vk_kernel_destroy(&p36_vk_qsa_attn_pf_gqa8);
     p36_vk_kernel_destroy(&p36_vk_q4_mtp_add);
@@ -309,6 +330,8 @@ int p36_gpu_qsa_select_and_attn_tensor(p36_gpu_tensor *attn_out,
     if (!n_tok || !attn_out || !scores_buf || !sel_blk || !idx_q || !kpool_q8 || !kpool_sc) return 0;
     const uint32_t n_blocks_all = (pos0 + n_tok) >> 2u;
     if (n_blocks_all > max_blocks) return 0;
+    const bool hr_tier = p36_hr_tier_ring_blocks != 0u && p36_hr_tier_tab && p36_hr_tier_want;
+    if (hr_tier && !(n_tok == 1u || (split_k && n_tok <= 16u)) && !(head_dim == 256u && n_head == n_head_kv * 8u)) return 0;
     pthread_mutex_lock(&p36_vk_mu);
     int ok = p36_vk_q4_ready_unlocked();
 
@@ -329,6 +352,26 @@ int p36_gpu_qsa_select_and_attn_tensor(p36_gpu_tensor *attn_out,
                                      sb, &spc, sizeof(spc),
                                      (n_blk + 3u) >> 2u, (bm_tot + bm - 1u) / bm, 1u);
         }
+        if (hr_tier) {
+            /* candidate row per token (cold candidates = wish list, ring candidates); nothing after this dispatch
+             * reads the scores again, so the 64-row score buffer is free for the next batch.  The tier only selects
+             * once blocks have left the ring, i.e. far beyond 512 blocks. */
+            struct { uint32_t pos0, t0, batch_m, score_stride, k, band, ring_lo, ring; } spc2 = {
+                pos0, t0, bm_tot, max_blocks, p36_hr_core_k ? p36_hr_core_k : 64u, p36_hr_tier_band,
+                p36_hr_tier_ring_lo, p36_hr_tier_ring_blocks
+            };
+            const p36_gpu_tensor *sb2[2] = { scores_buf, p36_hr_tier_want };
+            if (n_blk <= 512u) ok = 0;
+            if (ok) ok = p36_vk_run_unlocked("qsa_tier_cand", &p36_vk_qsa_tier_cand, sb2, &spc2, sizeof(spc2), bm_tot, 1u, 1u);
+            continue;
+        }
+        if (ok && n_blk > 512u && !hr_tier && p36_hr_core_k) {
+            struct { uint32_t pos0, t0, batch_m, score_stride, k; float tau; uint32_t mask, pad; } cpc = {
+                pos0, t0, bm_tot, max_blocks, p36_hr_core_k, p36_hr_core_tau, 0u, 0u
+            };
+            const p36_gpu_tensor *cb[2] = { scores_buf, sel_blk };
+            ok = p36_vk_run_unlocked("qsa_corecut", &p36_vk_qsa_corecut, cb, &cpc, sizeof(cpc), bm_tot, 1u, 1u);
+        }
         if (ok) {
             struct { uint32_t pos0, t0, batch_m, score_stride; } tpc = {
                 pos0, t0, bm_tot, max_blocks
@@ -339,6 +382,20 @@ int p36_gpu_qsa_select_and_attn_tensor(p36_gpu_tensor *attn_out,
         }
     }
 
+    if (ok && hr_tier) {
+        if (p36_hr_tier_batch_cb) {
+            /* prefill chunk: the host reads the cold candidates of all rows, fetches the most wanted ones and
+             * installs them (one wait per layer and chunk); the scores are not needed again */
+            pthread_mutex_unlock(&p36_vk_mu);
+            p36_hr_tier_batch_cb(0u, n_tok);
+            pthread_mutex_lock(&p36_vk_mu);
+        }
+        struct { uint32_t pos0, t0, batch_m, k, ring_lo, ring; } ppc = {
+            pos0, 0u, n_tok, p36_hr_core_k ? p36_hr_core_k : 64u, p36_hr_tier_ring_lo, p36_hr_tier_ring_blocks
+        };
+        const p36_gpu_tensor *pb[3] = { p36_hr_tier_want, p36_hr_tier_tab, sel_blk };
+        ok = p36_vk_run_unlocked("qsa_tier_pick", &p36_vk_qsa_tier_pick, pb, &ppc, sizeof(ppc), n_tok, 1u, 1u);
+    }
     /* Step 3: Sparse attention over the top-512 blocks + incomplete tail (0..3 tokens) */
     if (ok) {
         const uint32_t qg_stride = n_head * head_dim * 2u;
@@ -365,10 +422,10 @@ int p36_gpu_qsa_select_and_attn_tensor(p36_gpu_tensor *attn_out,
                 } apc = {
                     pos0, n_head, n_head_kv, head_dim, qg_stride,
                     n_spans, span_keys, k_cache_type, v_cache_type,
-                    k_cache_row_bytes, v_cache_row_bytes, 0u
+                    k_cache_row_bytes, v_cache_row_bytes, hr_tier ? p36_hr_tier_ring_blocks : 0u
                 };
                 const p36_gpu_tensor *ab[6] = { attn_q, attn_qg, k_cache, v_cache, sel_blk, p36_vk_qsa_part };
-                ok = p36_vk_run_unlocked("qsa_attn_dec", &p36_vk_qsa_attn_sparse, ab, &apc, sizeof(apc),
+                ok = p36_vk_run_unlocked("qsa_attn_dec", hr_tier ? &p36_vk_qsa_attn_sparse_tier : &p36_vk_qsa_attn_sparse, ab, &apc, sizeof(apc),
                                          n_head, n_tok, n_spans);
             }
             if (ok) {
@@ -396,10 +453,10 @@ int p36_gpu_qsa_select_and_attn_tensor(p36_gpu_tensor *attn_out,
             } apc = {
                 pos0, n_head, n_head_kv, head_dim, qg_stride,
                 1u, 0u, k_cache_type, v_cache_type,
-                k_cache_row_bytes, v_cache_row_bytes, 0u
+                k_cache_row_bytes, v_cache_row_bytes, hr_tier ? p36_hr_tier_ring_blocks : 0u
             };
             const p36_gpu_tensor *ab[6] = { attn_q, attn_qg, k_cache, v_cache, sel_blk, attn_out };
-            ok = p36_vk_run_unlocked("qsa_attn_pf_gqa8", &p36_vk_qsa_attn_pf_gqa8, ab, &apc, sizeof(apc),
+            ok = p36_vk_run_unlocked("qsa_attn_pf_gqa8", hr_tier ? &p36_vk_qsa_attn_pf_gqa8_tier : &p36_vk_qsa_attn_pf_gqa8, ab, &apc, sizeof(apc),
                                      n_head_kv, n_tok, 1u);
         } else {
             struct {

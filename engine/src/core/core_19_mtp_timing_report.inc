@@ -1203,6 +1203,143 @@ static void p36_copyrun_switch_overrides(p36_copyrun_cfg_t *c) {
                 c->min_w, c->max_w, c->start_w, c->streak, c->cool, c->esc_chars);
 }
 
+/* HR_SPEC_STATS=1 - cumulative MTP cycle statistics split by FlashHead router state, printed
+ * every 8 cycles (no device sync): cycles, committed tokens, per draft depth reached/accepted.
+ * Only cycles with verify_n <= 6 (MTP drafts; copy-run/lookup windows are wider) are counted. */
+static void hr_specstat_note(int verify_n, int commit_n) {
+    static int on = -1;
+    static long cyc[2], tok[2], reach[2][6], acc[2][6], n;
+    if (on < 0) { const char *e = getenv("HR_SPEC_STATS"); on = e && e[0] == '1'; }
+    if (!on || verify_n < 1 || verify_n > 6) return;
+    const int r = p36_gpu_bcq_fh_router_active() ? 1 : 0;
+    cyc[r]++; tok[r] += commit_n;
+    for (int d = 1; d < verify_n && d < 6; d++) { reach[r][d]++; if (commit_n > d) acc[r][d]++; }
+    if ((++n & 7) == 0) {
+        for (int a = 0; a < 2; a++)
+            fprintf(stderr, "p36: specstat router=%d cycles=%ld tokens=%ld d1=%ld/%ld d2=%ld/%ld d3=%ld/%ld d4=%ld/%ld\n",
+                    a, cyc[a], tok[a], acc[a][1], reach[a][1], acc[a][2], reach[a][2], acc[a][3], reach[a][3],
+                    acc[a][4], reach[a][4]);
+    }
+}
+
+/* HR_ORACLE=1 with HR_ORACLE_SWITCH=F - measurement only (greedy).  File content "r": record the
+ * tokens of the running generation by position.  Content "<W>" (2..16): replay - the verify window is the
+ * pending token plus the next W-1 recorded tokens, no MTP draft is evaluated (a perfect, free drafter).
+ * Rows beyond 4 need the per-row buffers (HR_LOOKUP_K > 1, lookup rows off via HR_LOOKUP_SWITCH). */
+enum { HR_ORC_CAP = 1 << 17 };
+static int32_t *hr_orc;
+static uint32_t hr_orc_last;
+static int hr_oracle_mode(void) {   /* 0 off, -1 record, W >= 2 play */
+    static int init, on, cur;
+    static const char *sw;
+    static double last;
+    if (!init) {
+        const char *e = getenv("HR_ORACLE");
+        init = 1;
+        sw = getenv("HR_ORACLE_SWITCH");
+        on = e && e[0] == '1' && sw && sw[0];
+        if (on) {
+            hr_orc = malloc((size_t)HR_ORC_CAP * sizeof(int32_t));
+            if (hr_orc) memset(hr_orc, 0xff, (size_t)HR_ORC_CAP * sizeof(int32_t)); else on = 0;
+        }
+    }
+    if (!on) return 0;
+    const double now = p36_now_sec();
+    if (now - last > 0.02) {
+        char b[16] = {0};
+        last = now;
+        cur = 0;
+        FILE *f = fopen(sw, "rb");
+        if (f) {
+            if (fgets(b, sizeof(b), f)) cur = b[0] == 'r' ? -1 : atoi(b);
+            fclose(f);
+        }
+        if (cur > P36_MTP_MAX_DRAFT) cur = P36_MTP_MAX_DRAFT;
+        if (cur == 1) cur = 0;
+    }
+    return cur;
+}
+static void hr_oracle_rec(uint32_t pos, int tok) {
+    if (!hr_orc || pos >= (uint32_t)HR_ORC_CAP) return;
+    if (pos + 8u < hr_orc_last)   /* a new request started: forget the old tail */
+        memset(hr_orc, 0xff, (size_t)HR_ORC_CAP * sizeof(int32_t));
+    hr_orc[pos] = tok;
+    hr_orc_last = pos;
+}
+static int hr_oracle_fill(uint32_t pos, int first, int *verify, int w, int eos) {
+    int n = 1;
+    if (!hr_orc || pos >= (uint32_t)HR_ORC_CAP || hr_orc[pos] != first) return 1;
+    while (n < w && pos + (uint32_t)n < (uint32_t)HR_ORC_CAP && hr_orc[pos + (uint32_t)n] >= 0 && verify[n - 1] != eos) {
+        verify[n] = hr_orc[pos + (uint32_t)n];
+        n++;
+    }
+    return n;
+}
+
+/* HR_SD_DUMP records (little endian):
+ *   draft: "SDR1" u32 req, u32 pos (position the draft is for), u16 depth (1 = first draft), u16 flags (1 sampled,
+ *          2 beyond the verify window), i32 input token, i32 draft token, i32 draft runner-up (-1), f32 draft margin,
+ *          f16[2048] head input (the vector the output head / FlashHead sees)
+ *   token: "SDT1" u32 req, u32 pos, i32 committed token, f32 temperature
+ *   main:  "SDM1" u32 req, u32 pos, i32 target top-1, i32 target top-2, f32 top1-top2 logit gap   (greedy only)
+ * A draft record is valid for training when the committed tokens at pos-depth+1 .. pos-1 equal the chain's inputs. */
+static void hr_sd_draft(p36_vulkan_runtime *rt, uint32_t pos, int depth, int flags, int in_tok, int tok, int tok2, float margin) {
+    float m[P36_N_EMBD];
+    uint16_t h[P36_N_EMBD];
+    if (!hr_sd_fp || !rt->mtp_head || !p36_gpu_tensor_read(rt->mtp_head, 0, m, sizeof(m))) return;
+    for (uint32_t i = 0; i < P36_N_EMBD; i++) h[i] = p36_f32_to_f16(m[i]);
+    const uint16_t dw[2] = { (uint16_t)depth, (uint16_t)flags };
+    const int32_t iw[3] = { in_tok, tok, tok2 };
+    fwrite("SDR1", 1, 4, hr_sd_fp); fwrite(&hr_sd_req, 4, 1, hr_sd_fp); fwrite(&pos, 4, 1, hr_sd_fp);
+    fwrite(dw, 2, 2, hr_sd_fp); fwrite(iw, 4, 3, hr_sd_fp); fwrite(&margin, 4, 1, hr_sd_fp); fwrite(h, 2, P36_N_EMBD, hr_sd_fp);
+    if (hr_sd_v2() && !(flags & 2)) {
+        /* v2: the draft layer's 4-stream output state g (input of the head mixer); for the first HR_SD_CHK drafts
+         * also the state right after fc + embedding add (x0) and, at depth 1, the layer input h (= target residual) */
+        hr_sd_w8192("SDG1", pos, depth, rt->q4_mtp_cur);
+        if (hr_sd_chk_left > 0) {
+            hr_sd_chk_left--;
+            if (hr_sd_chk_x) hr_sd_w8192("SDX1", pos, depth, hr_sd_chk_x);
+            if (depth == 1) hr_sd_w8192("SDI1", pos, in_tok, rt->q4_last_h);
+        }
+    }
+    fflush(hr_sd_fp);   /* whole records on disk at any request boundary, also when a cycle ends without a commit */
+}
+static void hr_sd_commit(uint32_t start_pos, const int *verify, int commit_n, float temp, bool greedy) {
+    if (!hr_sd_fp) return;
+    for (int i = 0; i < commit_n; i++) {
+        const uint32_t pos = start_pos + (uint32_t)i;
+        const int32_t t = verify[i];
+        fwrite("SDT1", 1, 4, hr_sd_fp); fwrite(&hr_sd_req, 4, 1, hr_sd_fp); fwrite(&pos, 4, 1, hr_sd_fp);
+        fwrite(&t, 4, 1, hr_sd_fp); fwrite(&temp, 4, 1, hr_sd_fp);
+        if (greedy && (uint32_t)i < hr_tv_n) {
+            const uint32_t p1 = pos + 1u;
+            float v0, v1;
+            memcpy(&v0, &hr_tv[4 * i + 2], sizeof(v0));
+            memcpy(&v1, &hr_tv[4 * i + 3], sizeof(v1));
+            const float gap = v0 - v1;
+            fwrite("SDM1", 1, 4, hr_sd_fp); fwrite(&hr_sd_req, 4, 1, hr_sd_fp); fwrite(&p1, 4, 1, hr_sd_fp);
+            fwrite(&hr_tv[4 * i], 4, 2, hr_sd_fp); fwrite(&gap, 4, 1, hr_sd_fp);
+        }
+    }
+    if (hr_sd_v2() && hr_sd_rt && hr_sd_rt->q4_x) hr_sd_rows(hr_sd_rt->q4_x, verify, start_pos, (uint32_t)commit_n);
+    hr_sd_last_pos = start_pos + (uint32_t)commit_n;   /* where the next cycle of this request starts */
+    fflush(hr_sd_fp);
+}
+
+static void hr_rj_tok(p36_engine *e, int tok) {
+    static uint8_t *seen;
+    if (tok < 0 || tok >= (int)P36_N_VOCAB) return;
+    if (!seen) { seen = calloc((size_t)P36_N_VOCAB / 8u + 1u, 1); if (!seen) return; }
+    if (seen[tok >> 3] & (1u << (tok & 7))) return;
+    seen[tok >> 3] |= (uint8_t)(1u << (tok & 7));
+    size_t n = 0;
+    char *t = p36_token_text(e, tok, &n);
+    fprintf(stderr, "p36: tk %d ", tok);
+    for (size_t i = 0; t && i < n; i++) fprintf(stderr, "%02x", (unsigned char)t[i]);
+    fputc('\n', stderr);
+    free(t);
+}
+
 /* HR_LOOKUP_SWITCH=F - prompt-lookup rows in the MTP cycle only while file F exists. */
 static int p36_lookup_k_eff(const p36_engine *e) {
     static int init;
@@ -1885,7 +2022,10 @@ int p36_session_eval_speculative(p36_session *s, int first_token,
         /* P36_MTP_TIMING: per-phase wall clock for one speculative cycle plus
          * the host readback volume and the GPU drains it caused.  Diagnostic
          * only: nothing below changes the tokens produced. */
-        const bool mtp_timing = getenv("P36_MTP_TIMING") != NULL;
+        uint64_t hrc0[8];
+        const bool hr_cyc = p36_gpu_hr_cyc_get(hrc0) != 0;
+        static double hr_cyc_prev_end;
+        const bool mtp_timing = hr_cyc || getenv("P36_MTP_TIMING") != NULL;
         double tc0 = 0.0, tc_fwd = 0.0, tc_draft = 0.0, tc_snap = 0.0;
         double tc_verify = 0.0;
         uint64_t tr0 = 0, tf0 = 0;
@@ -1901,6 +2041,8 @@ int p36_session_eval_speculative(p36_session *s, int first_token,
         float deep_margin = 0.0f;
         const int deep_rows = p36_mtp_deep_rows(e, &deep_margin);
         if (deep_rows > draft_cap) draft_cap = deep_rows;
+        const int hr_orc_m = stochastic ? 0 : hr_oracle_mode();
+        if (hr_orc_m > draft_cap) draft_cap = (e->lookup_k > 1 || hr_orc_m <= mtp_cap) ? hr_orc_m : draft_cap;
         if (draft_cap > P36_MTP_MAX_DRAFT) draft_cap = P36_MTP_MAX_DRAFT;
         if (draft_cap > accepted_cap) draft_cap = accepted_cap;
         if (draft_cap > max_tokens) draft_cap = max_tokens;
@@ -1939,13 +2081,32 @@ int p36_session_eval_speculative(p36_session *s, int first_token,
         verify_n = 1;
         prev_token = first_token;
         rt->q4_mtp_fh_want_topk = use_spec_path;
-        while (verify_n < mtp_cap && prev_token != eos_token) {
+        if (hr_orc_m == -1) hr_oracle_rec(start_pos, first_token);
+        bool hr_orc_used = false;
+        if (hr_orc_m >= 2 && !use_spec_path) {
+            verify_n = hr_oracle_fill(start_pos, first_token, verify, hr_orc_m < draft_cap ? hr_orc_m : draft_cap, eos_token);
+            hr_orc_used = verify_n > 1;
+            if (hr_orc_used && rt->qsa_kraw_tail[P36_N_LAYER] && rt->qsa_spec_kraw_tail[P36_N_LAYER])
+                (void)p36_gpu_tensor_copy(rt->qsa_spec_kraw_tail[P36_N_LAYER], 0, rt->qsa_kraw_tail[P36_N_LAYER], 0,
+                                          4u * 128u * sizeof(float));
+        }
+        const bool hr_sd = !hr_orc_used && hr_sd_on() && hr_sd_open(start_pos) &&
+                           p36_session_reserve_kv(s, start_pos + (uint32_t)hr_sd_depth() + 2u, start_pos);
+        const bool hr_rj = !use_spec_path && hr_rejlog_on();
+        float hr_rj_m[P36_MTP_MAX_DRAFT];
+        int hr_rj_gate_tok = -1;
+        float hr_rj_gate_m = 0.0f;
+        hr_ple_prefetch(s, verify, 0u, start_pos);
+        while (!hr_orc_used && verify_n < mtp_cap && prev_token != eos_token) {
             float margin = 0.0f;
             const p36_gpu_tensor *h = verify_n == 1
                 ? (g_p36_qwen4.mtp_bcq_ready ? rt->q4_last_h
                                              : (rt->last_h_raw ? rt->last_h_raw : rt->last_h))
                 : (g_p36_qwen4.mtp_bcq_ready ? rt->q4_mtp_cur : rt->mtp_cur);
-            if (!p36_mtp_eval_vulkan(s, prev_token, start_pos + (uint32_t)verify_n - 1u, h)) {
+            hr_mtp_depth = verify_n;
+            const bool hr_ev = p36_mtp_eval_vulkan(s, prev_token, start_pos + (uint32_t)verify_n - 1u, h);
+            hr_mtp_depth = 0;
+            if (!hr_ev) {
                 rt->q4_mtp_fh_want_topk = false;
                 for (int i = 0; i < P36_MTP_MAX_DRAFT; i++) p36_spec_dist_free(&draft_dists[i]);
                 p36_spec_pen_cleanup(s, &pt);
@@ -1965,15 +2126,31 @@ int p36_session_eval_speculative(p36_session *s, int first_token,
                                     &margin, &draft_dists[verify_n - 1])
                 : p36_mtp_pick(s, &margin);
             if (tok < 0) break;
+            if (!use_spec_path && margin < 2.0f && rt->q4_mtp_fh_top2 >= 0 && (hr_ple_prefetch_on() == 2 || hr_ple_prefetch_on() == 4)) {
+                /* near tie: the runner-up is the likeliest correction = next cycle's first token */
+                int alt[P36_MTP_MAX_DRAFT];
+                memcpy(alt, verify, (size_t)verify_n * sizeof(int));
+                alt[verify_n] = rt->q4_mtp_fh_top2;
+                hr_ple_prefetch(s, alt, (uint32_t)verify_n, start_pos);
+            }
             /* The margin gate reads only the draft, never the target, so it
              * stays lossless under rejection sampling.  Without it sampled
              * decode verified ~4 rows to commit 1.75 (79 vs 90 t/s plain). */
-            if (e->mtp_margin > 0.0f && margin < e->mtp_margin) break;
+            if (hr_sd)
+                hr_sd_draft(rt, start_pos + (uint32_t)verify_n, verify_n, stochastic ? 1 : 0, prev_token, tok,
+                            use_spec_path ? -1 : rt->q4_mtp_fh_top2, margin);
+            if (!hr_sd && e->mtp_margin > 0.0f && margin < e->mtp_margin) {
+                hr_rj_gate_tok = tok;
+                hr_rj_gate_m = margin;
+                break;
+            }
+            if (hr_rj) hr_rj_m[verify_n] = margin;
             /* HR_MTP_DEEP: rows beyond the normal chain only while the draft stays sure */
             if (verify_n >= mtp_cap_base && margin < deep_margin) break;
             verify[verify_n++] = tok;
             prev_token = tok;
             n_draft++;
+            hr_ple_prefetch(s, verify, (uint32_t)verify_n - 1u, start_pos);
             if (lookup_n > 2 && verify_n == 2 && lookup[0] == first_token &&
                 tok == lookup[1] && tok != eos_token) {
                 /* The draft agreed with the chain's first step: take the rest
@@ -1987,6 +2164,21 @@ int p36_session_eval_speculative(p36_session *s, int first_token,
                     if (lookup[li] == eos_token) break;
                 }
                 break;
+            }
+        }
+        if (hr_sd && !use_spec_path && verify_n == mtp_cap && prev_token != eos_token) {
+            /* deeper drafts for the data only (not verified): same recursion, positions beyond the window */
+            int ptok = prev_token;
+            for (int d = verify_n; d <= hr_sd_depth() && ptok != eos_token; d++) {
+                float mg = 0.0f;
+                hr_mtp_depth = d;
+                const bool hr_ev2 = p36_mtp_eval_vulkan(s, ptok, start_pos + (uint32_t)d - 1u, rt->q4_mtp_cur);
+                hr_mtp_depth = 0;
+                if (!hr_ev2) break;
+                const int tk = p36_mtp_pick(s, &mg);
+                if (tk < 0) break;
+                hr_sd_draft(rt, start_pos + (uint32_t)d, d, 2, ptok, tk, rt->q4_mtp_fh_top2, mg);
+                ptok = tk;
             }
         }
         rt->q4_mtp_fh_want_topk = false;
@@ -2014,7 +2206,17 @@ int p36_session_eval_speculative(p36_session *s, int first_token,
             /* The gate took every draft: decode the pending token plainly. */
             if (p36_session_eval_internal(s, first_token, false, err, errlen) != 0) return -1;
             accepted[0] = first_token;
-            if (mtp_timing) {
+            if (hr_cyc) {
+                uint64_t c1[8]; const double te = p36_now_sec();
+                (void)p36_gpu_hr_cyc_get(c1);
+                fprintf(stderr, "p36: cyc t0=%.6f pos=%u vn=1 cn=1 st=%d gap=%.3f draft=%.3f snap=0 verify=%.3f commit=0 wait=%.3f submit=%.3f "
+                        "waits=%" PRIu64 " blocked=%" PRIu64 " submits=%" PRIu64 " flushes=%" PRIu64 " disp=%" PRIu64 "\n",
+                        tc0, start_pos, (int)stochastic, hr_cyc_prev_end > 0 ? (tc0 - hr_cyc_prev_end) * 1e3 : 0.0,
+                        (tc_draft - tc0) * 1e3, (te - tc_draft) * 1e3, (double)(c1[0] - hrc0[0]) / 1e6,
+                        (double)(c1[3] - hrc0[3]) / 1e6, c1[1] - hrc0[1], c1[2] - hrc0[2], c1[4] - hrc0[4],
+                        c1[5] - hrc0[5], c1[7] - hrc0[7]);
+                hr_cyc_prev_end = te;
+            } else if (mtp_timing) {
                 p36_mtp_timing_report(start_pos, "no-draft", 0, 1, 0, tc0, tc_draft,
                                       tc_draft, tc_draft, tc_draft, p36_now_sec(), tr0, tf0);
             }
@@ -2072,9 +2274,40 @@ int p36_session_eval_speculative(p36_session *s, int first_token,
         for (int i = 0; i < P36_MTP_MAX_DRAFT; i++) p36_spec_dist_free(&draft_dists[i]);
         p36_spec_pen_cleanup(s, &pt);
         if (commit_n < 0) return -1;
+        if (hr_orc_m == -1) for (int i = 0; i < commit_n; i++) hr_oracle_rec(start_pos + (uint32_t)i, verify[i]);
+        hr_sd_rt = rt;
+        if (hr_sd) hr_sd_commit(start_pos, verify, commit_n, stochastic && params ? params->temperature : 0.0f, !use_spec_path);
+        if (hr_rj && !hr_orc_used) {
+            /* one line per cycle: drafts with their margins, the gated draft, and per row the target's top-2 and gap */
+            fprintf(stderr, "p36: rj pos=%u vn=%d cn=%d gate=%d:%.2f d=%d", start_pos, verify_n, commit_n,
+                    hr_rj_gate_tok, (double)hr_rj_gate_m, verify[0]);
+            for (int i = 1; i < verify_n; i++) { fprintf(stderr, ",%d:%.2f", verify[i], (double)hr_rj_m[i]); }
+            fputs(" m=", stderr);
+            for (uint32_t i = 0; i < hr_tv_n && i < (uint32_t)verify_n; i++) {
+                float v0, v1;
+                memcpy(&v0, &hr_tv[4u * i + 2u], sizeof(v0));
+                memcpy(&v1, &hr_tv[4u * i + 3u], sizeof(v1));
+                fprintf(stderr, "%s%d:%d:%.2f", i ? "," : "", hr_tv[4u * i], hr_tv[4u * i + 1u], (double)(v0 - v1));
+            }
+            fputc('\n', stderr);
+            hr_rj_tok(e, hr_rj_gate_tok);   /* token texts only after the cycle line is complete */
+            for (int i = 0; i < verify_n; i++) hr_rj_tok(e, verify[i]);
+            for (uint32_t i = 0; i < hr_tv_n && i < (uint32_t)verify_n; i++) hr_rj_tok(e, hr_tv[4u * i]);
+        }
+        hr_specstat_note(verify_n, commit_n);
         s->spec_tail_start = start_pos;
         s->spec_tail_commit = commit_n;
-        if (mtp_timing) {
+        if (hr_cyc) {
+            uint64_t c1[8]; const double te = p36_now_sec();
+            (void)p36_gpu_hr_cyc_get(c1);
+            fprintf(stderr, "p36: cyc t0=%.6f pos=%u vn=%d cn=%d st=%d gap=%.3f draft=%.3f snap=%.3f verify=%.3f commit=%.3f wait=%.3f submit=%.3f "
+                    "waits=%" PRIu64 " blocked=%" PRIu64 " submits=%" PRIu64 " flushes=%" PRIu64 " disp=%" PRIu64 "\n",
+                    tc0, start_pos, verify_n, commit_n, (int)stochastic, hr_cyc_prev_end > 0 ? (tc0 - hr_cyc_prev_end) * 1e3 : 0.0,
+                    (tc_draft - tc0) * 1e3, (tc_snap - tc_draft) * 1e3, (tc_verify - tc_snap) * 1e3, (te - tc_verify) * 1e3,
+                    (double)(c1[0] - hrc0[0]) / 1e6, (double)(c1[3] - hrc0[3]) / 1e6, c1[1] - hrc0[1], c1[2] - hrc0[2],
+                    c1[4] - hrc0[4], c1[5] - hrc0[5], c1[7] - hrc0[7]);
+            hr_cyc_prev_end = te;
+        } else if (mtp_timing) {
             p36_mtp_timing_report(start_pos,
                                   commit_n == verify_n ? "full-accept" : "partial",
                                   verify_n, commit_n, n_draft, tc0, tc_fwd, tc_draft,
@@ -2108,6 +2341,9 @@ const float *p36_session_logits(p36_session *s, int *n_vocab) {
 
 static void p36_session_reset_runtime(p36_session *s) {
     if (!s) return;
+#ifndef P36_NO_GPU
+    p36_hr_anchor_drop(s);
+#endif
     s->spec_tail_valid = false;
     s->copyrun_tail_valid = false;
     s->copyrun_cool_until = 0;
@@ -2200,6 +2436,14 @@ void p36_session_rewind(p36_session *s, int pos) {
     s->spec_tail_valid = false;
     if (getenv("P36_LOOKUP_TIME")) fprintf(stderr, "rewind: FULL resync to pos=%d (len=%d tail_start=%u tail_commit=%d)\n", pos, s->checkpoint.len, s->spec_tail_start, s->spec_tail_commit);
     for (int i = 0; i < pos; i++) p36_tokens_push(&prefix, s->checkpoint.v[i]);
+#ifndef P36_NO_GPU
+    if (pos > 0 && p36_hr_anchor_restore_for(s, pos, pos)) {
+        /* the session stands at the anchor: the sync below only appends [anchor, pos) */
+        if (p36_session_sync(s, &prefix, NULL, 0) != 0) p36_session_invalidate(s);
+        p36_tokens_free(&prefix);
+        return;
+    }
+#endif
     p36_session_reset_runtime(s);
     s->mtp_draft_valid = false;
     s->mtp_draft_token = -1;

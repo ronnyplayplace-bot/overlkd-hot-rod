@@ -342,9 +342,19 @@ static bool p36_vk_gpu_busy_unlocked(void) {
     return false;
 }
 
+/* HR_CYCPROF=1 - host-side accounting without GPU queries: time blocked on fences,
+ * time inside vkEndCommandBuffer+vkQueueSubmit, counts.  Read per MTP cycle by core_19. */
+static int p36_hr_cyc_on = -1;
+static uint64_t p36_hr_cyc[8]; /* 0 wait_ns 1 waits 2 blocked 3 submit_ns 4 submits 5 flushes 6 read_ns 7 dispatches */
+static inline int p36_hr_cycprof(void) {
+    if (p36_hr_cyc_on < 0) { const char *e = getenv("HR_CYCPROF"); p36_hr_cyc_on = e && (e[0] == '1' || e[0] == '2') ? e[0] - '0' : 0; }
+    return p36_hr_cyc_on;
+}
+
 static int p36_vk_slot_wait_unlocked(p36_vk_cb_slot *s) {
     VkResult rc = VK_SUCCESS;
     if (!s->pending) return 1;
+    const uint64_t hr0 = p36_hr_cycprof() ? p36_vk_now_ns() : 0;
     uint64_t w0 = p36_vk.prof_kernel ? p36_vk_now_ns() : 0;
     if (p36_vk_device_lost) { s->pending = false; return 0; }
     /* Decode batches finish in tens of microseconds; spinning on the fence
@@ -359,11 +369,13 @@ static int p36_vk_slot_wait_unlocked(p36_vk_cb_slot *s) {
     } else if (rc == VK_NOT_READY) {
         uint64_t b0 = p36_vk.prof_kernel ? p36_vk_now_ns() : 0;
         rc = vkWaitForFences(p36_vk.device, 1, &s->fence, VK_TRUE, UINT64_MAX);
+        if (hr0) p36_hr_cyc[2]++;
         if (p36_vk.prof_kernel) {
             p36_vk_wait_blocked++;
             p36_vk_wait_block_ns += p36_vk_now_ns() - b0;
         }
     }
+    if (hr0) { p36_hr_cyc[0] += p36_vk_now_ns() - hr0; p36_hr_cyc[1]++; }
     if (rc != VK_SUCCESS) {
         /* A lost device never signals this fence; drop the slot so callers
          * unwind instead of waiting on it again. */
@@ -399,6 +411,8 @@ static int p36_vk_submit_current_unlocked(bool host_read) {
                              0, 1, &host_barrier, 0, NULL, 0, NULL);
     }
     p36_vk_prof_group_close_locked();
+    const uint64_t hr_s0 = p36_hr_cycprof() ? p36_vk_now_ns() : 0;
+    if (hr_s0) p36_hr_cyc[7] += p36_vk_batch_count;
     {
         /* P36_VK_PROF_KERNEL splits the submit path, which no other counter
          * covers: driver-side command buffer teardown versus queue submit. */
@@ -432,6 +446,7 @@ static int p36_vk_submit_current_unlocked(bool host_read) {
             return p36_vk_ok(rc, "vkQueueSubmit");
         }
     }
+    if (hr_s0) { p36_hr_cyc[3] += p36_vk_now_ns() - hr_s0; p36_hr_cyc[4]++; }
     s->pending = true;
     s->seq = ++p36_vk_submit_seq;
     p36_vk_batch_recording = false;
@@ -491,6 +506,12 @@ static int p36_vk_flush_unlocked(void) {
         if (!p36_vk_slot_wait_unlocked(&p36_vk_ring[i])) ok = 0;
     }
     if (had_work) {
+        if (p36_hr_cycprof()) p36_hr_cyc[5]++;
+        if (p36_hr_cycprof() == 2) {
+            const uint64_t n1 = p36_vk_now_ns();
+            fprintf(stderr, "p36: fl t=%.6f wait=%.3f %s\n", (double)t0 / 1e9, (double)(n1 - t0) / 1e6,
+                    p36_vk_flush_reason ? p36_vk_flush_reason : "-");
+        }
         p36_vk_prof_flushes++;
         p36_vk_flush_total++;
         {

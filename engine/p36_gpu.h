@@ -45,6 +45,8 @@ int p36_gpu_tensor_read(const p36_gpu_tensor *tensor, uint64_t offset, void *dat
  * an open-batch flush (a GPU drain).  Used by P36_MTP_TIMING. */
 uint64_t p36_gpu_read_bytes(void);
 uint64_t p36_gpu_read_flushes(void);
+int p36_gpu_hr_cyc_get(uint64_t out[8]);
+int p36_gpu_kick(void);
 int p36_gpu_tensor_copy(p36_gpu_tensor *dst, uint64_t dst_offset,
                           const p36_gpu_tensor *src, uint64_t src_offset,
                           uint64_t bytes);
@@ -1685,6 +1687,12 @@ int p36_gpu_bcq_set_moe_signs(uint32_t layer, const uint32_t *words, uint32_t n_
 int p36_gpu_bcq_register_flashhead(int32_t lm_dense_id, const uint32_t *perm, uint32_t V,
                                    const void *centroids_f16, uint32_t C, uint32_t K);
 int p36_gpu_bcq_has_flashhead(void);
+/* Experimental: trained FlashHead cluster router (f16 [C][K], same layout as the centroids). Only the
+ * MTP draft uses FlashHead, so the router changes drafts, never the verified output. */
+int p36_gpu_bcq_register_fh_router(const void *f16, uint32_t C, uint32_t K);
+int p36_gpu_bcq_fh_router_ready(void);
+void p36_gpu_bcq_fh_use_router(int on);
+int p36_gpu_bcq_fh_router_active(void);
 #define P36_GPU_FH_TOPK 32u
 int p36_gpu_bcq_flashhead_top2(const p36_gpu_tensor *h, uint32_t top_p,
                                int32_t *out_top1, int32_t *out_top2, float *out_margin);

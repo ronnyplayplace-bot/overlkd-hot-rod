@@ -509,6 +509,20 @@ int p36_gpu_tensor_read(const p36_gpu_tensor *tensor, uint64_t offset, void *dat
 
 uint64_t p36_gpu_read_bytes(void) { return p36_vk_read_bytes_total; }
 uint64_t p36_gpu_read_flushes(void) { return p36_vk_flush_total; }
+/* submit the open batch without waiting for it (the GPU starts on what is recorded so far
+ * while the host goes on to something slow, e.g. the PLE page fetch). */
+int p36_gpu_kick(void) {
+    pthread_mutex_lock(&p36_vk_mu);
+    int ok = (p36_vk_batch_recording && p36_vk_batch_count > 0u) ? p36_vk_submit_eager_unlocked() : 1;
+    pthread_mutex_unlock(&p36_vk_mu);
+    return ok;
+}
+/* HR_CYCPROF: copies the 8 counters; returns 0 when off. */
+int p36_gpu_hr_cyc_get(uint64_t out[8]) {
+    if (!p36_hr_cycprof()) return 0;
+    memcpy(out, p36_hr_cyc, sizeof(p36_hr_cyc));
+    return 1;
+}
 
 int p36_gpu_tensor_copy(p36_gpu_tensor *dst, uint64_t dst_offset,
                         const p36_gpu_tensor *src, uint64_t src_offset,

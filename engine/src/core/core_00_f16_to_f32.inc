@@ -1122,6 +1122,7 @@ typedef struct {
     p36_gpu_tensor *qsa_kraw_tail[P36_MAX_LAYER + 1];
     p36_gpu_tensor *qsa_qk, *qsa_k, *qsa_q, *qsa_scores, *qsa_sel_blk;
     uint32_t qsa_max_blocks;
+    bool hr_tier_pending_init;         /* HR_KVTIER: set up at the first sparse forward */
     /* Qwen4 speculative verify rollback + BCQ MTP state */
     p36_gpu_tensor *q4_last_h;         /* [8192] 4-stream HC residual before output_hc */
     p36_gpu_tensor *q4_ple_spec_state; /* [9 * 8192] PLE conv state snapshot */
@@ -1141,6 +1142,7 @@ typedef struct {
     bool q4_mtp_fh_topk_valid;
     int q4_mtp_fh_topk_n;
     int32_t q4_mtp_fh_top1;
+    int32_t q4_mtp_fh_top2;   /* runner-up id of the last FlashHead draft (-1 = none) */
     float q4_mtp_fh_margin;
     int32_t q4_mtp_fh_topk_ids[P36_GPU_FH_TOPK];
     float q4_mtp_fh_topk_vals[P36_GPU_FH_TOPK];

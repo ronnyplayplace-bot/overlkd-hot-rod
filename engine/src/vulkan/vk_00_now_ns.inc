@@ -732,7 +732,18 @@ static uint64_t p36_vk_now_ns(void) {
  * design; never enable this outside a timing experiment. */
 static bool p36_vk_skip_barriers(void) {
     static int cached = -1;
-    if (cached < 0) cached = getenv("P36_VK_SKIP_BARRIERS") != NULL;
+    static const char *hr_sw;   /* HR_SKIP_BARRIERS_SWITCH=F - same timing probe, only while F exists */
+    if (cached < 0) {
+        cached = getenv("P36_VK_SKIP_BARRIERS") != NULL;
+        hr_sw = getenv("HR_SKIP_BARRIERS_SWITCH");
+        if (hr_sw && !hr_sw[0]) hr_sw = NULL;
+    }
+    if (hr_sw) {
+        static unsigned n;
+        static bool on;
+        if ((n++ & 4095u) == 0u) on = access(hr_sw, F_OK) == 0;   /* re-check every 4096 calls */
+        if (on) return true;
+    }
     return cached == 1;
 }
 

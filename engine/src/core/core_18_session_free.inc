@@ -1,4 +1,11 @@
+#ifndef P36_NO_GPU
+static void p36_hr_anchor_drop(const p36_session *s);
+static void p36_hr_anchor_take(p36_session *s, bool has_logits);
+#endif
 void p36_session_free(p36_session *s) {
+#ifndef P36_NO_GPU
+    if (s) p36_hr_anchor_drop(s);
+#endif
     if (!s) return;
     s->engine->session_bytes -= s->reserved_context_bytes;
     s->engine->live_sessions--;
@@ -233,6 +240,8 @@ static int p36_session_prefill_range(p36_session *s, const p36_tokens *prompt, i
         }
         compute_logits = (i + n) == prompt->len;
 #ifndef P36_NO_GPU
+        /* HR_ANCHOR: state at the start of the last chunk of a longer prefill (covers a changed last message) */
+        if (compute_logits && i > start && i == s->checkpoint.len) p36_hr_anchor_take(s, false);
         if (ple_ahead) {
             /* rows of this chunk are asked for by the PLE layer itself; hint the following ones */
             int want = i + n + ple_ahead_tok;
@@ -308,12 +317,152 @@ bool p36_session_vision_prefix_matches(const p36_session *s,
     return true;
 }
 
+/* ---- HR_ANCHOR=<1..4>: in-memory state anchors (off by default) ----
+ * The recurrent layers cannot be rewound, so a request whose prompt is not an extension of the live session used to
+ * re-prefill everything from token 0 (same request twice, retry, changed last message, follow-up after an answer that
+ * was cut at the token limit).  The KV rows, pooled index keys and MTP rows below a position stay valid when later rows
+ * are overwritten; what is missing is only the O(1) frontier state at that position.  An anchor is a host copy of
+ * exactly that state (GDN state + conv of the recurrent layers, the indexer's open-group tails, PLE conv history, last
+ * hidden, logits; ~36 MB).  Anchors are taken at the end of every prompt sync and at the start of the last prefill
+ * chunk of a prompt (no logits there: usable only when at least one token follows), for positions of at least
+ * HR_ANCHOR_MIN tokens (default 2048).  A later sync or rewind that diverges at or after an anchor restores the newest
+ * usable anchor: a prompt-end anchor when the new prompt ends exactly there (same request again, retry), otherwise the
+ * chunk-start anchor (changed last message, follow-up after a cut answer: at most one chunk is prefilled again).
+ * HR_ANCHOR = number of anchors (1 chunk-start + HR_ANCHOR-1 prompt-end; 3 is a good value). */
+#ifndef P36_NO_GPU
+enum { P36_HR_ANCHOR_MAX = 4 };
+typedef struct {
+    bool valid;
+    bool has_logits;
+    int pos;
+    const p36_session *owner;
+    uint8_t *buf;
+    size_t cap;
+} p36_hr_anchor;
+static p36_hr_anchor g_hr_anchor[P36_HR_ANCHOR_MAX];
+
+static int p36_hr_anchor_count(void) {
+    static int n = -1;
+    if (n < 0) {
+        const char *e = getenv("HR_ANCHOR");
+        n = e ? atoi(e) : 0;
+        if (n < 0) n = 0;
+        if (n > P36_HR_ANCHOR_MAX) n = P36_HR_ANCHOR_MAX;
+    }
+    return n;
+}
+
+/* mode 0: size, 1: runtime -> buf, 2: buf -> runtime.  Returns the byte count, 0 on failure. */
+static size_t p36_hr_anchor_walk(p36_vulkan_runtime *rt, uint8_t *buf, int mode) {
+    size_t off = 0;
+    p36_gpu_tensor *list[2 * P36_MAX_LAYER + 8];
+    uint64_t bytes[2 * P36_MAX_LAYER + 8];
+    int n = 0;
+    for (uint32_t il = 0; il < P36_N_LAYER; il++) {
+        if (p36_layer_is_full_attention(il)) {
+            if (rt->qsa_kraw_tail[il]) { list[n] = rt->qsa_kraw_tail[il]; bytes[n++] = 4u * 128u * sizeof(float); }
+            continue;
+        }
+        if (!rt->recurrent[il].conv || !rt->recurrent[il].state) return 0;
+        list[n] = rt->recurrent[il].conv; bytes[n++] = p36_vulkan_recurrent_conv_bytes();
+        list[n] = rt->recurrent[il].state; bytes[n++] = p36_gpu_tensor_bytes(rt->recurrent[il].state);
+    }
+    if (rt->qsa_kraw_tail[P36_N_LAYER]) { list[n] = rt->qsa_kraw_tail[P36_N_LAYER]; bytes[n++] = 4u * 128u * sizeof(float); }
+    if (rt->q4_ple_state) { list[n] = rt->q4_ple_state; bytes[n++] = 9u * P36_Q4_HC * P36_N_EMBD * sizeof(float); }
+    if (rt->last_h) { list[n] = rt->last_h; bytes[n++] = (uint64_t)P36_N_EMBD * sizeof(float); }
+    if (rt->last_h_raw) { list[n] = rt->last_h_raw; bytes[n++] = (uint64_t)P36_N_EMBD * sizeof(float); }
+    if (rt->q4_last_h) { list[n] = rt->q4_last_h; bytes[n++] = (uint64_t)P36_Q4_HC * P36_N_EMBD * sizeof(float); }
+    if (rt->logits) { list[n] = rt->logits; bytes[n++] = (uint64_t)P36_N_VOCAB * sizeof(float); }
+    for (int i = 0; i < n; i++) {
+        if (mode == 1 && !p36_gpu_tensor_read(list[i], 0, buf + off, bytes[i])) return 0;
+        if (mode == 2 && !p36_gpu_tensor_write(list[i], 0, buf + off, bytes[i])) return 0;
+        off += (size_t)bytes[i];
+    }
+    return off;
+}
+
+static void p36_hr_anchor_drop(const p36_session *s) {
+    for (int i = 0; i < P36_HR_ANCHOR_MAX; i++) if (g_hr_anchor[i].owner == s) g_hr_anchor[i].valid = false;
+}
+
+static void p36_hr_anchor_take(p36_session *s, bool has_logits) {
+    const int count = p36_hr_anchor_count();
+    if (count <= 0 || !s || !p36_engine_uses_vulkan_runtime(s->engine) ||
+        g_p36_shape.variant != P36_VARIANT_QWEN4EXP || s->vision_state || !s->checkpoint_valid ||
+        (has_logits && s->logits_stale)) return;
+    static int min_tok = -1;
+    if (min_tok < 0) { const char *e = getenv("HR_ANCHOR_MIN"); min_tok = e ? atoi(e) : 2048; }
+    if (s->checkpoint.len < min_tok) return;
+    p36_vulkan_runtime *rt = (p36_vulkan_runtime *)s->runtime;
+    if (!rt || !rt->q4_last_h) return;
+    /* slot 0: the newest chunk-start anchor (no logits); slots 1..count-1: prompt-end anchors, lowest position replaced */
+    p36_hr_anchor *a = NULL;
+    if (!has_logits) {
+        a = &g_hr_anchor[0];
+        if (a->valid && a->owner == s && a->pos == s->checkpoint.len) return;
+    } else {
+        if (count < 2) return;
+        for (int i = 1; i < count; i++)
+            if (g_hr_anchor[i].valid && g_hr_anchor[i].owner == s && g_hr_anchor[i].pos == s->checkpoint.len) return;
+        for (int i = 1; i < count && !a; i++) if (!g_hr_anchor[i].valid) a = &g_hr_anchor[i];
+        if (!a) for (int i = 1; i < count; i++) if (!a || g_hr_anchor[i].pos < a->pos) a = &g_hr_anchor[i];
+    }
+    const size_t need = p36_hr_anchor_walk(rt, NULL, 0);
+    if (!need) return;
+    if (a->cap < need) {
+        free(a->buf);
+        a->buf = malloc(need);
+        a->cap = a->buf ? need : 0;
+    }
+    a->valid = false;
+    if (!a->buf) return;
+    if (p36_hr_anchor_walk(rt, a->buf, 1) != need) return;
+    a->valid = true; a->has_logits = has_logits; a->pos = s->checkpoint.len; a->owner = s;
+    if (getenv("HR_ANCHOR_LOG")) fprintf(stderr, "p36: anchor take pos=%d logits=%d bytes=%zu\n", a->pos, (int)has_logits, need);
+}
+
+/* Restore the newest anchor at or before max_pos for a prompt of need_len tokens.  An anchor without logits is only
+ * usable when tokens follow it.  On success the session stands at the anchor position. */
+static bool p36_hr_anchor_restore_for(p36_session *s, int max_pos, int need_len) {
+    if (p36_hr_anchor_count() <= 0 || !s || s->vision_state || !p36_engine_uses_vulkan_runtime(s->engine)) return false;
+    p36_hr_anchor *best = NULL;
+    for (int i = 0; i < P36_HR_ANCHOR_MAX; i++) {
+        p36_hr_anchor *a = &g_hr_anchor[i];
+        if (!a->valid || a->owner != s || a->pos > max_pos || a->pos > s->checkpoint.len) continue;
+        /* Verified exact on the device: a prompt-end anchor followed by decode (anchor == prompt end), and a
+         * chunk-start anchor followed by prefill.  A prompt-end anchor followed by prefill gave a wrong state in the
+         * test (cause not found yet), so that combination is not used. */
+        if (a->has_logits ? a->pos != need_len : a->pos >= need_len) continue;
+        if (!best || a->pos > best->pos) best = a;
+    }
+    if (!best) return false;
+    p36_vulkan_runtime *rt = (p36_vulkan_runtime *)s->runtime;
+    if (!rt || p36_hr_anchor_walk(rt, best->buf, 2) == 0) { p36_hr_anchor_drop(s); return false; }
+    for (int i = 0; i < P36_HR_ANCHOR_MAX; i++)
+        if (g_hr_anchor[i].owner == s && g_hr_anchor[i].pos > best->pos) g_hr_anchor[i].valid = false;
+    s->checkpoint.len = best->pos;
+    s->checkpoint_valid = true;
+    s->spec_tail_valid = false;
+    s->copyrun_tail_valid = false;
+    s->spec_tail_tops_raw = false;
+    s->spec_bonus_valid = false;
+    s->logits_stale = !best->has_logits;
+    s->logits_host_valid = false;
+    s->gpu_top2_valid = false;
+    s->mtp_draft_valid = false;
+    s->mtp_draft_token = -1;
+    if (getenv("HR_ANCHOR_LOG")) fprintf(stderr, "p36: anchor restore pos=%d (common %d, prompt %d)\n", best->pos, max_pos, need_len);
+    return true;
+}
+#endif
+
 static int p36_session_sync_inner(p36_session *s, const p36_tokens *prompt, char *err, size_t errlen);
 
 int p36_session_sync(p36_session *s, const p36_tokens *prompt, char *err, size_t errlen) {
     int rc = p36_session_sync_inner(s, prompt, err, errlen);
 #ifndef P36_NO_GPU
     p36_session_release_prefill_slab(s);
+    if (rc == 0) p36_hr_anchor_take(s, true);
 #endif
     return rc;
 }
@@ -338,6 +487,15 @@ static int p36_session_sync_inner(p36_session *s, const p36_tokens *prompt, char
     {
         return p36_session_prefill_range(s, prompt, s->checkpoint.len, err, errlen);
     }
+#ifndef P36_NO_GPU
+    if (!s->vision_state && s->checkpoint_valid && p36_hr_anchor_count() > 0) {
+        int common = 0;
+        const int lim = prompt->len < s->checkpoint.len ? prompt->len : s->checkpoint.len;
+        while (common < lim && prompt->v[common] == s->checkpoint.v[common]) common++;
+        if (p36_hr_anchor_restore_for(s, common, prompt->len))
+            return p36_session_prefill_range(s, prompt, s->checkpoint.len, err, errlen);
+    }
+#endif
     p36_session_reset_runtime(s);
     s->vision_state = false;
     free(s->vision_spans);

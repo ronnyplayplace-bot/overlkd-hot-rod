@@ -1663,6 +1663,29 @@ static int p36_vk_bcq_pf_q8r_x16_unlocked(const p36_vk_bcq_dense_entry *d, const
                                (d->N + 127u) >> 7u, (M + 63u) >> 6u, 1u);
 }
 
+/* HR_Q8R_RN=8 (optional HR_Q8R_RN_SWITCH=F: only while F exists) - the M=3..4 Q8R F32 decode kernels
+ * (plain and lm_head-permuted) built with 8 instead of 4 rows per lane group (same source, -DRN=8: X stays in
+ * registers for twice as many weight rows; per-row arithmetic and order unchanged = bit-identical).
+ * Needs bcq_dense_q8r_f32_m4_rn8.spv / bcq_dense_q8r_perm_m4_rn8.spv in the shader directory. */
+static p36_vk_kernel p36_hr_q8r_f32_m4_rn8, p36_hr_q8r_perm_m4_rn8;
+static bool p36_hr_q8r_rn8(void) {
+    static int init, on;
+    static const char *sw;
+    if (!init) {
+        const char *e = getenv("HR_Q8R_RN");
+        init = 1;
+        on = e && atoi(e) == 8;
+        sw = getenv("HR_Q8R_RN_SWITCH");
+        if (sw && !sw[0]) sw = NULL;
+        if (on) {
+            p36_hr_q8r_f32_m4_rn8  = P36_VK_KERNEL("vulkan/bcq_dense_q8r_f32_m4_rn8.spv",  3, 28, 1u << 2);
+            p36_hr_q8r_perm_m4_rn8 = P36_VK_KERNEL("vulkan/bcq_dense_q8r_perm_m4_rn8.spv", 4, 28, 1u << 2);
+            fprintf(stderr, "p36: HR_Q8R_RN=8%s\n", sw ? " (switch file)" : "");
+        }
+    }
+    return on && (!sw || access(sw, F_OK) == 0);
+}
+
 int p36_gpu_bcq_dense_tensor(p36_gpu_tensor *out, const p36_gpu_tensor *x,
                              int32_t dense_id, uint32_t M) {
     if (!out || !x || M == 0 || dense_id < 0) return 0;
@@ -1721,7 +1744,8 @@ int p36_gpu_bcq_dense_tensor(p36_gpu_tensor *out, const p36_gpu_tensor *x,
                            : ((bm == 2u) ? "bcq_dense_q8r_perm_m2"
                            : "bcq_dense_q8r_perm_m1"));
             const uint32_t lpr = (d->K >= 512u) ? 32u : ((d->K >= 256u) ? 16u : 8u);
-            const uint32_t rn = (bm == 4u) ? 4u : ((bm == 2u) ? 2u : 1u);
+            uint32_t rn = (bm == 4u) ? 4u : ((bm == 2u) ? 2u : 1u);
+            if (bm == 4u && lpr == 32u && p36_hr_q8r_rn8()) { k = &p36_hr_q8r_perm_m4_rn8; rn = 8u; }
             const uint32_t rows_per_wg = (256u / lpr) * rn;
             struct { uint32_t base_w, N, K, M, sc_off_w, lpr, flags; } dpc = {
                 0u, d->N, d->K, M, d->sc_off_w, lpr, 0u
@@ -1785,8 +1809,9 @@ int p36_gpu_bcq_dense_tensor(p36_gpu_tensor *out, const p36_gpu_tensor *x,
         uint32_t lpr = d->codec_id == 16u
             ? (d->K >= 256u ? 32u : 16u)
             : (d->K >= 512u ? 32u : (d->K >= 256u ? 16u : 8u));
-        const uint32_t rn = (d->codec_id == 8u)
+        uint32_t rn = (d->codec_id == 8u)
             ? ((bm == 4u) ? 4u : ((bm == 2u) ? 2u : 1u)) : 1u;
+        if (d->codec_id == 8u && bm == 4u && lpr == 32u && d->N >= 1024u && p36_hr_q8r_rn8()) { k = &p36_hr_q8r_f32_m4_rn8; rn = 8u; }
         uint32_t rows_per_wg = (256u / lpr) * rn;
         struct { uint32_t base_w, N, K, M, sc_off_w, lpr, flags; } dpc = {
             0u, d->N, d->K, M, d->sc_off_w, lpr, 0u
@@ -2228,6 +2253,36 @@ int p36_gpu_bcq_register_flashhead(int32_t lm_dense_id, const uint32_t *perm, ui
     return ok;
 }
 
+static int32_t p36_fh_router_id = -1;
+static int p36_fh_router_on;
+
+int p36_gpu_bcq_register_fh_router(const void *f16, uint32_t C, uint32_t K) {
+    if (!f16 || !p36_vk_bcq.fh_ready || C != p36_vk_bcq.fh_C || !K) return 0;
+    /* Own device buffer, not the BCQ weight arena: the 128K loan profile plans that arena to the byte. */
+    const uint64_t bytes = (uint64_t)C * K * sizeof(uint16_t);
+    pthread_mutex_lock(&p36_vk_mu);
+    if (!p36_vk.ready || p36_vk_bcq.n_dense >= P36_VK_BCQ_MAX_DENSE) {
+        pthread_mutex_unlock(&p36_vk_mu);
+        return 0;
+    }
+    p36_gpu_tensor *buf = p36_vk_tensor_alloc_kind_unlocked(bytes, true, false);
+    if (!buf) {
+        pthread_mutex_unlock(&p36_vk_mu);
+        return 0;
+    }
+    p36_vk_bcq_copy_into_tensor_unlocked(buf, 0, f16, bytes);
+    int32_t id = (int32_t)p36_vk_bcq.n_dense++;
+    p36_vk_bcq.dense[id] = (p36_vk_bcq_dense_entry){ .buf = buf, .codec_id = 16u, .N = C, .K = K, .lpr = 1u };
+    pthread_mutex_unlock(&p36_vk_mu);
+    p36_fh_router_id = id;
+    return 1;
+}
+
+int p36_gpu_bcq_fh_router_ready(void) { return p36_fh_router_id >= 0; }
+void p36_gpu_bcq_fh_use_router(int on) { p36_fh_router_on = on && p36_fh_router_id >= 0; }
+int p36_gpu_bcq_fh_router_active(void) { return p36_fh_router_on; }
+static int32_t p36_fh_score_id(void) { return p36_fh_router_on ? p36_fh_router_id : p36_vk_bcq.fh_cent_id; }
+
 int p36_gpu_bcq_has_flashhead(void) {
     return p36_vk_bcq.fh_ready ? 1 : 0;
 }
@@ -2238,7 +2293,7 @@ int p36_gpu_bcq_flashhead_top2(const p36_gpu_tensor *h, uint32_t top_p,
     if (top_p == 0u) top_p = 24u;
     if (top_p > 64u) top_p = 64u;
     if (top_p > p36_vk_bcq.fh_C) top_p = p36_vk_bcq.fh_C;
-    if (!p36_gpu_bcq_dense_tensor(p36_vk_bcq.fh_scores, h, p36_vk_bcq.fh_cent_id, 1u)) return 0;
+    if (!p36_gpu_bcq_dense_tensor(p36_vk_bcq.fh_scores, h, p36_fh_score_id(), 1u)) return 0;
 
     pthread_mutex_lock(&p36_vk_mu);
     const p36_vk_bcq_dense_entry *d = &p36_vk_bcq.dense[p36_vk_bcq.fh_lm_id];
@@ -2285,7 +2340,7 @@ int p36_gpu_bcq_flashhead_topk(const p36_gpu_tensor *h, uint32_t top_p,
     if (top_p == 0u) top_p = 24u;
     if (top_p > 64u) top_p = 64u;
     if (top_p > p36_vk_bcq.fh_C) top_p = p36_vk_bcq.fh_C;
-    if (!p36_gpu_bcq_dense_tensor(p36_vk_bcq.fh_scores, h, p36_vk_bcq.fh_cent_id, 1u)) return 0;
+    if (!p36_gpu_bcq_dense_tensor(p36_vk_bcq.fh_scores, h, p36_fh_score_id(), 1u)) return 0;
 
     pthread_mutex_lock(&p36_vk_mu);
     const p36_vk_bcq_dense_entry *d = &p36_vk_bcq.dense[p36_vk_bcq.fh_lm_id];

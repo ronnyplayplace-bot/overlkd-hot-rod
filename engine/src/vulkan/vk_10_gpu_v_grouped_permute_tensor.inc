@@ -874,6 +874,11 @@ int p36_gpu_rms_norm_rope_qwen_kv_store_tensor(p36_gpu_tensor *k_cache,
 /* Fused RMS norm + Qwen RoPE + quantized KV store (Q8_0 K / Q4_0 V).
  * Same semantics as p36_gpu_rms_norm_rope_qwen_kv_store_tensor but writes
  * quantized blocks directly on the GPU, eliminating the host round-trip. */
+/* HR_KVTIER: nonzero = K/V rows are stored at pos % ring_rows (tier shader variant) */
+uint32_t p36_hr_tier_ring_rows = 0;
+static p36_vk_kernel p36_vk_rms_norm_rope_kv_quant_tier;
+static bool p36_vk_rms_norm_rope_kv_quant_tier_init = false;
+
 int p36_gpu_rms_norm_rope_qwen_kv_store_quant_tensor(p36_gpu_tensor *k_cache,
                                                 p36_gpu_tensor *v_cache,
                                                 const p36_gpu_tensor *k,
@@ -892,6 +897,11 @@ int p36_gpu_rms_norm_rope_qwen_kv_store_quant_tensor(p36_gpu_tensor *k_cache,
     const uint32_t head_dim = P36_VK_N_HEAD_DIM;
     uint64_t rows = (uint64_t)n_head * n_tok;
     uint64_t src_floats;
+    const uint32_t hr_ring = p36_hr_tier_ring_rows;
+    if (hr_ring) {
+        if (src_stride < head_dim || rows == 0 || cap < hr_ring || n_tok > hr_ring) return 0;
+        cap = hr_ring;
+    } else
     if (src_stride < head_dim || rows == 0 || cap == 0 ||
         pos0 >= cap || n_tok > cap - pos0) return 0;
     /* The kernel writes fixed Q8_0 K rows and Q4_0 V rows; reject any
@@ -924,7 +934,13 @@ int p36_gpu_rms_norm_rope_qwen_kv_store_quant_tensor(p36_gpu_tensor *k_cache,
     int ok = wt != NULL;
     if (ok) {
         const p36_gpu_tensor *bindings[5] = { k, wt, k_cache, v, v_cache };
-        ok = p36_vk_run_unlocked("norm_rope_kv_quant", &p36_vk.rms_norm_rope_kv_quant,
+        if (hr_ring && !p36_vk_rms_norm_rope_kv_quant_tier_init) {
+            p36_vk_rms_norm_rope_kv_quant_tier =
+                P36_VK_KERNEL("vulkan/rms_norm_rope_kv_qwen_quant_tier.spv", 5, 32, (1u << 2) | (1u << 4));
+            p36_vk_rms_norm_rope_kv_quant_tier_init = true;
+        }
+        ok = p36_vk_run_unlocked("norm_rope_kv_quant",
+                                 hr_ring ? &p36_vk_rms_norm_rope_kv_quant_tier : &p36_vk.rms_norm_rope_kv_quant,
                                  bindings, &push, sizeof(push),
                                  n_head, n_tok, 1);
     }
