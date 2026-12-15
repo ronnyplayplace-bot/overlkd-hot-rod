@@ -1,0 +1,95 @@
+#version 460
+/* HR_KVTIER / core selection: between qsa_score and qsa_topk.  Per token: (mask != 0) blocks whose table entry is
+ * 0xffffffff (not resident) score 0; then only the K best scores are kept (ties with the K-th too; with tau > 0 also
+ * every score >= tau * best).  With mask every other RESIDENT block gets a tiny score that grows with the block id,
+ * so qsa_topk fills its remaining slots with the newest resident blocks; without mask they become 0 (newest first).
+ * Same 4-pass 8-bit MSB radix select as qsa_topk.comp.  One 256-thread workgroup per token in [t0, t0 + batch_m). */
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) buffer Scores { float scores[]; };
+layout(set = 0, binding = 1) readonly buffer Tab { uint tab[]; };
+
+layout(push_constant) uniform Push {
+    uint pos0;
+    uint t0;
+    uint batch_m;
+    uint score_stride;
+    uint k;
+    float tau;
+    uint mask;
+    uint pad;
+} pc;
+
+shared uint sh_hist[256];
+shared uint sh_scan[256];
+shared uint sh_chosen;
+shared uint sh_rem;
+shared uint sh_max;
+
+uint sbits(uint row, uint b) {
+    if (pc.mask != 0u && tab[b] == 0xffffffffu) return 0u;
+    return floatBitsToUint(max(0.0, scores[row + b]));
+}
+
+void main(void) {
+    const uint lid   = gl_LocalInvocationID.x;
+    const uint rel_t = gl_WorkGroupID.x;
+    if (rel_t >= pc.batch_m) return;
+    const uint t = pc.t0 + rel_t;
+    const uint n_full = (pc.pos0 + t + 1u) >> 2u;
+    if (n_full <= 512u || pc.k == 0u) return;
+
+    const uint row = rel_t * pc.score_stride;
+    uint prefix = 0u;
+    uint rem = min(pc.k, n_full);
+
+    if (lid == 0u) sh_max = 0u;
+    barrier();
+    uint mx = 0u;
+    for (uint b = lid; b < n_full; b += 256u) mx = max(mx, sbits(row, b));
+    atomicMax(sh_max, mx);
+    barrier();
+
+    for (uint pass = 0u; pass < 4u; pass++) {
+        const uint shift = (3u - pass) * 8u;
+        const uint mask = (pass == 0u) ? 0u : (~0u << (shift + 8u));
+        sh_hist[lid] = 0u;
+        barrier();
+        for (uint b = lid; b < n_full; b += 256u) {
+            const uint u = sbits(row, b);
+            if ((u & mask) == prefix) atomicAdd(sh_hist[(u >> shift) & 255u], 1u);
+        }
+        barrier();
+        const uint ridx = 255u - lid;
+        uint val = sh_hist[ridx];
+        sh_scan[lid] = val;
+        barrier();
+        for (uint off = 1u; off < 256u; off <<= 1u) {
+            uint add = (lid >= off) ? sh_scan[lid - off] : 0u;
+            barrier();
+            sh_scan[lid] += add;
+            barrier();
+        }
+        const uint incl = sh_scan[lid];
+        const uint excl = incl - val;
+        if (excl < rem && incl >= rem) {
+            sh_chosen = ridx;
+            sh_rem = rem - excl;
+        }
+        barrier();
+        prefix |= (sh_chosen << shift);
+        rem = sh_rem;
+    }
+
+    uint thr = max(prefix, 1u);                          /* bits of the K-th best score; a zero score is never core */
+    if (pc.tau > 0.0) {
+        const uint tb = floatBitsToUint(max(0.0, uintBitsToFloat(sh_max) * pc.tau));
+        thr = max(min(thr, tb), 1u);
+    }
+    for (uint b = lid; b < n_full; b += 256u) {
+        const uint u = sbits(row, b);
+        if (u >= thr) continue;
+        if (pc.mask != 0u && tab[b] != 0xffffffffu) scores[row + b] = 1.0e-30 * float(b + 1u);
+        else scores[row + b] = 0.0;
+    }
+}

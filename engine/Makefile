@@ -350,6 +350,14 @@ VULKAN_SHADERS := \
 	vulkan/qsa_score_m1.spv \
 	vulkan/qsa_score_m8.spv \
 	vulkan/qsa_topk.spv \
+	vulkan/qsa_corecut.spv \
+	vulkan/qsa_tier_cand.spv \
+	vulkan/qsa_tier_pick.spv \
+	vulkan/qsa_attn_sparse_tier.spv \
+	vulkan/qsa_attn_pf_gqa8_tier.spv \
+	vulkan/rms_norm_rope_kv_qwen_quant_tier.spv \
+	vulkan/bcq_dense_q8r_f32_m4_rn8.spv \
+	vulkan/bcq_dense_q8r_perm_m4_rn8.spv \
 	vulkan/qsa_attn_sparse.spv \
 	vulkan/qsa_attn_pf_gqa8.spv \
 	vulkan/recur_norm_gate_sigmoid.spv \
@@ -679,6 +687,26 @@ vulkan/qsa_score_m8.spv: vulkan/qsa_score.comp
 
 vulkan/qsa_topk.spv: vulkan/qsa_topk.comp
 	$(GLSLC) --target-env=vulkan1.3 -O -o $@ $<
+
+# HR_KVTIER / HR_QSA_CORE (lab switches; the production shaders above are untouched).  Built with the optimizing
+# shaderc glslc like the productive decode kernels: with the glslangValidator front end the tier costs 16-18 % decode.
+vulkan/qsa_corecut.spv: vulkan/qsa_corecut.comp
+	$(GLSLC_OPT) --target-env=vulkan1.3 -O -o $@ $<
+
+vulkan/qsa_tier_cand.spv: vulkan/qsa_tier_cand.comp
+	$(GLSLC_OPT) --target-env=vulkan1.3 -O -o $@ $<
+
+vulkan/qsa_tier_pick.spv: vulkan/qsa_tier_pick.comp
+	$(GLSLC_OPT) --target-env=vulkan1.3 -O -o $@ $<
+
+vulkan/qsa_attn_sparse_tier.spv: vulkan/qsa_attn_sparse_tier.comp
+	$(GLSLC_OPT) --target-env=vulkan1.3 -O -o $@ $<
+
+vulkan/qsa_attn_pf_gqa8_tier.spv: vulkan/qsa_attn_pf_gqa8_tier.comp
+	$(GLSLC_OPT) --target-env=vulkan1.3 -O -o $@ $<
+
+vulkan/rms_norm_rope_kv_qwen_quant_tier.spv: vulkan/rms_norm_rope_kv_qwen_quant_tier.comp
+	$(GLSLC_OPT) --target-env=vulkan1.3 -O -o $@ $<
 
 vulkan/qsa_attn_sparse.spv: vulkan/qsa_attn_sparse.comp
 	$(GLSLC) --target-env=vulkan1.3 -O -o $@ $<
@@ -1930,3 +1958,10 @@ vulkan/moe_down_gemm_iq3xxs_t16.spv: vulkan/moe_down_gemm.comp
 
 vulkan/moe_down_gemm_q3k_t16.spv: vulkan/moe_down_gemm.comp
 	$(GLSLC) -O --target-env=vulkan1.1 -DP36_MOE_Q3K -DP36_SLOT_TILE=16u -o $@ $<
+
+# HR_Q8R_RN=8 variants (also built by default, see the shader list above)
+rn8: vulkan/bcq_dense_q8r_f32_m4_rn8.spv vulkan/bcq_dense_q8r_perm_m4_rn8.spv
+vulkan/bcq_dense_q8r_f32_m4_rn8.spv: vulkan/bcq_dense_f32in_wave.comp
+	$(GLSLC_OPT) --target-env=vulkan1.3 -O -DCODEC=8 -DBM=4 -DRN=8 -o $@ $<
+vulkan/bcq_dense_q8r_perm_m4_rn8.spv: vulkan/bcq_dense_f32in_wave.comp
+	$(GLSLC_OPT) --target-env=vulkan1.3 -O -DCODEC=8 -DBM=4 -DRN=8 -DOUT_PERM -o $@ $<

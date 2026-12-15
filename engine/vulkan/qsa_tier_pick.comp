@@ -1,0 +1,92 @@
+#version 460
+/* HR_KVTIER pass 2: the 512 KV slots of a token from its candidate row (qsa_tier_cand) and the cold table.
+ *   core  = the K best by score among the ring candidates and the cold candidates that are resident now
+ *   rest  = the newest ring blocks that are not core
+ * Cost is (candidates)^2 per token, independent of the context length.  The order is a function of scores and block
+ * ids alone (core by descending score, ties newer first, then newest blocks), so the attention sums are repeatable.
+ * A block >= ring_lo lives in the ring at (block % ring); a cold block at its cold-table slot. */
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer Cand { uint cand[]; };
+layout(set = 0, binding = 1) readonly buffer Tab { uint tab[]; };
+layout(set = 0, binding = 2) writeonly buffer SelBlk { uint sel_blk[]; };
+
+layout(push_constant) uniform Push {
+    uint pos0;
+    uint t0;
+    uint batch_m;
+    uint k;
+    uint ring_lo;
+    uint ring;
+} pc;
+
+shared uint sh_b[384];      /* 0..255 cold, 256..383 ring */
+shared uint sh_u[384];      /* score bits, 0 = not usable */
+shared uint sh_core[128];   /* ring block of the core entry with rank r (0xffffffff: none or cold) */
+shared uint sh_nc;
+
+void main(void) {
+    const uint lid   = gl_LocalInvocationID.x;
+    const uint rel_t = gl_WorkGroupID.x;
+    if (rel_t >= pc.batch_m) return;
+    const uint t = pc.t0 + rel_t;
+    const uint n_full = (pc.pos0 + t + 1u) >> 2u;
+    const uint cb = t * 1024u;
+    const uint dst = t * 512u;
+    const uint k = min(pc.k, 128u);
+    const uint n_cold = min(cand[cb + 768u], 256u);
+    const uint n_ring = min(cand[cb + 769u], 128u);
+
+    {
+        const uint b = cand[cb + lid];
+        const bool ok = lid < n_cold && b < pc.ring_lo && tab[b] != 0xffffffffu;
+        sh_b[lid] = b;
+        sh_u[lid] = ok ? cand[cb + 256u + lid] : 0u;
+    }
+    if (lid < 128u) {
+        sh_b[256u + lid] = cand[cb + 512u + lid];
+        sh_u[256u + lid] = (lid < n_ring) ? cand[cb + 640u + lid] : 0u;
+        sh_core[lid] = 0xffffffffu;
+    }
+    if (lid == 0u) sh_nc = 0u;
+    barrier();
+
+    for (uint e = lid; e < 384u; e += 256u) {
+        const uint u = sh_u[e];
+        if (u == 0u) continue;
+        const uint b = sh_b[e];
+        uint r = 0u;
+        for (uint j = 0u; j < n_cold; j++) {
+            const uint uj = sh_u[j];
+            r += (uj > u || (uj == u && sh_b[j] > b)) ? 1u : 0u;
+        }
+        for (uint j = 256u; j < 256u + n_ring; j++) {
+            const uint uj = sh_u[j];
+            r += (uj > u || (uj == u && sh_b[j] > b)) ? 1u : 0u;
+        }
+        if (r < k) {
+            sel_blk[dst + r] = (e < 256u) ? tab[b] : (b % pc.ring);
+            if (e >= 256u) sh_core[r] = b;
+            atomicAdd(sh_nc, 1u);
+        }
+    }
+    barrier();
+    const uint nc = min(sh_nc, k);
+
+    /* fill with the newest blocks that are not core (all of them are ring blocks: the ring holds >= 1024) */
+    for (uint j = lid; j < 512u; j += 256u) {
+        if (j >= n_full) continue;
+        const uint b = n_full - 1u - j;
+        uint c_gt = 0u;
+        bool is_core = false;
+        for (uint r = 0u; r < nc; r++) {
+            const uint c = sh_core[r];
+            if (c == 0xffffffffu) continue;
+            c_gt += (c > b) ? 1u : 0u;
+            is_core = is_core || (c == b);
+        }
+        if (is_core) continue;
+        const uint pos = nc + j - c_gt;
+        if (pos < 512u) sel_blk[dst + pos] = b % pc.ring;
+    }
+}

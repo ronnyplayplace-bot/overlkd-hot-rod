@@ -1,0 +1,121 @@
+#version 460
+/* HR_KVTIER pass 1, right after qsa_score (the only pass that reads the score row).  Per token (256 threads) it
+ * leaves a short candidate row behind, so that the selection itself (qsa_tier_pick) no longer scans the context:
+ *   cand[t][  0..255]  cold candidates: blocks below ring_lo inside the BAND best blocks by production score
+ *   cand[t][256..511]  their score bits
+ *   cand[t][512..639]  ring candidates: the K best blocks at or above ring_lo
+ *   cand[t][640..767]  their score bits
+ *   cand[t][768], [769] number of cold / ring candidates
+ * Both lists are in ascending block order (deterministic), unused ids are 0xffffffff.  The cold list is at the same
+ * time the wish list the host reads.  Radix select as in qsa_topk.comp. */
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer Scores { float scores[]; };
+layout(set = 0, binding = 1) writeonly buffer Cand { uint cand[]; };
+
+layout(push_constant) uniform Push {
+    uint pos0;
+    uint t0;
+    uint batch_m;
+    uint score_stride;
+    uint k;
+    uint band;
+    uint ring_lo;
+    uint ring;
+} pc;
+
+shared uint sh_hist[256];
+shared uint sh_scan[256];
+shared uint sh_chosen;
+shared uint sh_rem;
+
+uint raw_bits(uint row, uint b) { return floatBitsToUint(max(0.0, scores[row + b])); }
+
+/* bits of the rem0-th largest score among the blocks [lo, hi) */
+uint radix_select(uint row, uint lo, uint hi, uint rem0, uint lid) {
+    uint prefix = 0u;
+    uint rem = rem0;
+    for (uint pass = 0u; pass < 4u; pass++) {
+        const uint shift = (3u - pass) * 8u;
+        const uint mask = (pass == 0u) ? 0u : (~0u << (shift + 8u));
+        sh_hist[lid] = 0u;
+        barrier();
+        for (uint b = lo + lid; b < hi; b += 256u) {
+            const uint u = raw_bits(row, b);
+            if ((u & mask) == prefix) atomicAdd(sh_hist[(u >> shift) & 255u], 1u);
+        }
+        barrier();
+        const uint ridx = 255u - lid;
+        uint val = sh_hist[ridx];
+        sh_scan[lid] = val;
+        barrier();
+        for (uint off = 1u; off < 256u; off <<= 1u) {
+            uint add = (lid >= off) ? sh_scan[lid - off] : 0u;
+            barrier();
+            sh_scan[lid] += add;
+            barrier();
+        }
+        const uint incl = sh_scan[lid];
+        const uint excl = incl - val;
+        if (excl < rem && incl >= rem) {
+            sh_chosen = ridx;
+            sh_rem = rem - excl;
+        }
+        barrier();
+        prefix |= (sh_chosen << shift);
+        rem = sh_rem;
+    }
+    return prefix;
+}
+
+/* every block of [lo, hi) with score bits >= thr, ascending, at most cap of them */
+void emit(uint row, uint lo, uint hi, uint thr, uint cap, uint base_id, uint base_sc, uint base_n, uint lid) {
+    const uint n = hi > lo ? hi - lo : 0u;
+    const uint chunk = (n + 255u) >> 8u;
+    const uint c0 = lo + min(lid * chunk, n);
+    const uint c1 = lo + min(lid * chunk + chunk, n);
+    uint cnt = 0u;
+    for (uint b = c0; b < c1; b++) cnt += (raw_bits(row, b) >= thr) ? 1u : 0u;
+    sh_scan[lid] = cnt;
+    barrier();
+    for (uint off = 1u; off < 256u; off <<= 1u) {
+        uint add = (lid >= off) ? sh_scan[lid - off] : 0u;
+        barrier();
+        sh_scan[lid] += add;
+        barrier();
+    }
+    uint dst = sh_scan[lid] - cnt;
+    if (lid == 255u) cand[base_n] = min(sh_scan[255], cap);
+    barrier();
+    for (uint b = c0; b < c1; b++) {
+        const uint u = raw_bits(row, b);
+        if (u >= thr) {
+            if (dst < cap) { cand[base_id + dst] = b; cand[base_sc + dst] = u; }
+            dst++;
+        }
+    }
+    barrier();
+}
+
+void main(void) {
+    const uint lid   = gl_LocalInvocationID.x;
+    const uint rel_t = gl_WorkGroupID.x;
+    if (rel_t >= pc.batch_m) return;
+    const uint t = pc.t0 + rel_t;
+    const uint n_full = (pc.pos0 + t + 1u) >> 2u;
+    const uint cb = t * 1024u;
+    cand[cb + lid] = 0xffffffffu;
+    if (lid < 128u) cand[cb + 512u + lid] = 0xffffffffu;
+    if (lid == 0u) { cand[cb + 768u] = 0u; cand[cb + 769u] = 0u; }
+    const uint lo = min(pc.ring_lo, n_full);
+    const uint row = rel_t * pc.score_stride;
+    const uint band = min(pc.band, 256u), k = min(pc.k, 128u);
+
+    /* cold candidates: inside the band of the whole context, but not in the ring */
+    const uint thr_band = max(radix_select(row, 0u, n_full, min(band, n_full), lid), 1u);
+    emit(row, 0u, lo, thr_band, 256u, cb, cb + 256u, cb + 768u, lid);
+
+    /* ring candidates */
+    const uint thr_ring = max(radix_select(row, lo, n_full, min(k, n_full - lo), lid), 1u);
+    emit(row, lo, n_full, thr_ring, 128u, cb + 512u, cb + 640u, cb + 769u, lid);
+}
