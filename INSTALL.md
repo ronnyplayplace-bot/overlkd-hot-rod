@@ -119,3 +119,14 @@ For coding with thinking enabled, replace the disabled setting with `"thinking":
 - For HTTP 400, read the error, shorten the history or crop the screenshot and retry. A new conversation starts a new history. Client timeouts or compaction thresholds may be lower than the server's limits.
 - If memory protection stops startup, inspect available memory, VRAM and other users of the board. Leave the limits intact. One monitored start on our test board exceeded the VRAM threshold. A later start with identical files succeeded.
 - To revert, stop this foreground process with Ctrl+C, wait for it to exit, open a fresh terminal in the old engine directory and restore the old launch command. Check `/v1/models` and send a text request. No model conversion is needed.
+
+## What we tested
+
+We built a clean checkout on a 16 GB BC-250 with CachyOS and Mesa RADV, using a local Git bundle and verified v2 files. The server tests passed. All 391 compiled shaders matched our running installation. We used an isolated local port and kept the board's memory and temperature protections active.
+
+| Short startup check | Observed reply | Lowest sampled available system memory |
+|---|---|---:|
+| 128K profile above with the projector | `READY` and the exact screenshot heading `Export / 26` | 1,524 MiB |
+| Previous v1.1.1 64K text command with the new executable | `READY` | 1,411 MiB |
+
+These are short checks with existing drivers and packages. Memory use changes with the workload. **256K, 512K and 1M are experimental lab results only.** The 1M run continued a cached text session. This guide covers the daily profile.

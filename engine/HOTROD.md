@@ -11,6 +11,15 @@ The Git history shows the exact split: the first engine commit is the unchanged
 upstream subset, followed by the vendored Vulkan headers, the HOT ROD kernels
 and the HOT ROD runtime.
 
+## v1.2.0 daily profile
+
+Start with the [current launch command](../INSTALL.md#4-start-the-server). The table below includes earlier tuning profiles. Keep their settings separate.
+
+- Set `HR_BCQ_BLOCK_MIB=512` for smaller weight allocations. The default is 2,048 MiB. A single weight may require more than the target.
+- For screenshots add `--vision` with the separate Qwen4 F16 projector and set `HR_VISION_STREAM=1`. The 131,072-position text profile allows 65,536 total positions when images are present. Image turns release text prefix snapshots and run without speculation.
+- Use an explicit `thinking_budget` within `max_tokens`. Tool schemas with a boolean parameter accept capitalized XML true and false values. [Details and limits](../CHANGELOG.md).
+- 256K, 512K and 1M are experimental text-only lab results. The 1M run reused cached history.
+
 ## What HOT ROD adds
 
 | Part | Where | Switch |
@@ -40,7 +49,7 @@ Common flags for all profiles: `-ctk q8_0 -ctv q4_0 --prefill-chunk 512 -t 8
 --mtp-draft 5 --mtp-margin 1.0 --lookup-k 0` and `P36_BCQ_FIT=1`
 (`--prefill-chunk` 512, or 1024 in the bank-free 32K/64K profiles), plus
 `MALLOC_ARENA_MAX=2 MALLOC_TRIM_THRESHOLD_=131072` and `HR_COPYRUN=1`.
-The full everyday command is in [`../INSTALL.md`](../INSTALL.md#7-up-to-128k-context).
+The full everyday command is in [`../INSTALL.md`](../INSTALL.md#4-start-the-server).
 
 Memory (BC-250, host `MemAvailable` minimum while serving): 32K ≈ 1.24 GB,
 64K ≈ 1.02 GB at 60.6K filled positions, 128K banks ≈ 1.0 GB. KV costs about

@@ -1,5 +1,32 @@
 # Changelog
 
+## v1.2.0 – 2026-12-16
+
+HOTROD-CODER v2 can now read a screenshot in the same conversation as your code and tool results. The 50 model files are unchanged. For images, add a separate Qwen4 F16 projector and enable streaming as shown in the [installation guide](INSTALL.md).
+
+### What changed since v1.1.1
+
+- **Screenshots.** The server checks image identity when reusing chat history. Replacing a screenshot with another of the same size invalidates incompatible cached state. A tool call can be followed by an updated screenshot. The projector loads its weights in pieces.
+- **Context.** Our daily profile has 131,072 positions for text. Any request with images has a combined limit of 65,536 positions in this profile. History, input, thinking and output all count. The server checks length again after restoring generated turns and limits thinking when space is tight.
+- **Memory.** Switching to images releases text-only prefix snapshots. Three occupied slots returned 102.3 MiB in one test. The next text session can rebuild them. The guide selects `HR_BCQ_BLOCK_MIB=512` for weight allocation. The default stays at 2,048 MiB. An indivisible weight can exceed the target. Six short code outputs matched byte for byte in the block-size comparison.
+- **Tools.** Complete Qwen XML tool calls now produce JSON booleans for `True` and `False` when the OpenAI tool schema explicitly requires a boolean. This applies to streamed and single responses. Ambiguous types stay unchanged.
+- **Thinking.** Quoted control markers and markers in code can be discussed without accidentally toggling thinking in the tested cases. Standalone control words still work. For a predictable limit, send an explicit `thinking_budget`. The reasoning level alone does not select a different prompt for v2.
+- **Accounting.** Prefix reuse includes restored anchors. Interrupted prompt processing reports completed chunks instead of counting all planned work. This changes how to interpret counters across releases.
+
+### What we checked
+
+On our 16 GB AMD BC-250 with Linux and Mesa RADV, a screenshot test at 65,484 input positions recovered an early text key and the heading. The follow-up reused 65,494 positions and processed 19 new ones. The combined build passed two image checks and matched six short code references. These checks cover specific cases. We make no general speed or coding-quality claim for this update.
+
+### Limits and experiments
+
+- Use up to four PNG or JPEG images per tiered request, up to 4,194,304 decoded pixels and 896 merged visual tokens each. Avoid single-row or single-column token grids. The model replies in text. Image requests run without speculative decoding.
+- Memory headroom is small. One monitored startup crossed our 8 GiB VRAM threshold and rolled back. Subsequent starts with the same files succeeded. Keep the previous installation and all memory protections.
+- **Experimental, outside this release profile.** Separate text-only lab runs reached 256K, 512K and a million positions. The million-position result continued a cached conversation. It does not establish a cold million-token prompt or reliable everyday use at those lengths. Client automation, experimental weights and lab cache policies are outside this source update.
+
+### Upgrade
+
+Build in a separate directory and follow [INSTALL.md](INSTALL.md). Reuse your verified [HOTROD-CODER v2](https://huggingface.co/overlkd/HOTROD-CODER-v2-BCQ) files. To roll back, stop the new server and start v1.1.1 with its original command in a fresh shell.
+
 ## v1.1.1 – 2026-12-15 (bug-fix release)
 
 Recommended for everyone who uses v1.1.0 or v1.0.0-preview, above all for coding
