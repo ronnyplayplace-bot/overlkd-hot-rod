@@ -331,6 +331,13 @@ static bool parse_completion_request(p36_engine *e, server *s, const char *body,
             }
             free(prompt);
             prompt = value;
+        } else if (!strcmp(key, "cache_prompt")) {
+            bool on = true;
+            if (!json_bool(&p, &on)) {
+                free(key);
+                goto bad;
+            }
+            r->cache_prompt_off = !on;
         } else if (!strcmp(key, "model")) {
             if (!json_string_replace(&p, &r->model)) {
                 free(key);

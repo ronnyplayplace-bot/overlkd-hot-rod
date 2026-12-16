@@ -1,5 +1,12 @@
 # Changelog
 
+## v1.3.0 – 2026-12-17
+
+- [HOTROD-CODER v2 Large](https://huggingface.co/overlkd/HOTROD-CODER-v2-Large-BCQ) ships separately. Keep the smaller model in its own directory.
+- [Manual profiles](INSTALL.md) start at 128K with MTP. For 256K, 512K and 1M the launcher uses target-only decoding, compact candidate storage and deferred NVMe writes.
+- The [Pi client](client/) quotes matching source lines and uses a temporary image window. Screenshots share 65,536 positions with text and generation.
+- [Measurements and limitations](INSTALL.md#measurements) include cache reuse and the cost of long prefill.
+
 ## v1.2.0 – 2026-12-16
 
 HOTROD-CODER v2 can now read a screenshot in the same conversation as your code and tool results. The 50 model files are unchanged. For images, add a separate Qwen4 F16 projector and enable streaming as shown in the [installation guide](INSTALL.md).

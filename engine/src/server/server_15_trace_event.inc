@@ -539,6 +539,20 @@ static void *decode_worker_main(void *arg) {
     return NULL;
 }
 
+/* Optional local progress. Publish counts only, never prompts or identifiers. */
+static void hr_progress_write(int current, int total, int cached) {
+    const char *path = getenv("HR_PREFILL_PROGRESS");
+    if (!path || *path != '/' || current < 0 || current > total || cached < 0 || cached > total) return;
+    char tmp[4096], line[96];
+    const int plen = snprintf(tmp, sizeof(tmp), "%s.XXXXXX", path);
+    if (plen < 0 || (size_t)plen >= sizeof(tmp)) return;
+    const int fd = mkstemp(tmp);
+    if (fd < 0) return;
+    const int n = snprintf(line, sizeof(line), "%d %d %d\n", current, total, cached);
+    const bool ok = n > 0 && (size_t)n < sizeof(line) && write(fd, line, (size_t)n) == n;
+    if (close(fd) || !ok || rename(tmp, path)) unlink(tmp);
+}
+
 static void server_progress_cb(void *ud, const char *event, int current, int total) {
     server_prefill_progress *p = ud;
     if (!p || !event) return;
@@ -552,6 +566,7 @@ static void server_progress_cb(void *ud, const char *event, int current, int tot
         if (p->cached_tokens == current) return;
         p->cached_tokens = current;
         r->cached_tokens = current;
+        hr_progress_write(current, p->prompt_tokens, current);
         request_ctx_span(p->ctx, sizeof(p->ctx), current, p->prompt_tokens);
         server_telemetry *t = p->srv ? p->srv->telemetry : NULL;
         if (t && p->slot && p->slot->id >= 0 && p->slot->id < t->slot_count) {
@@ -587,6 +602,7 @@ static void server_progress_cb(void *ud, const char *event, int current, int tot
     if (interval_tokens < 0) interval_tokens = 0;
     double interval_s = p->seen ? now - p->last_t : 0.0;
     double chunk_tps = interval_s > 0.0 ? (double)interval_tokens / interval_s : 0.0;
+    hr_progress_write(current, p->prompt_tokens, p->cached_tokens);
     p->last_current = current;
     p->last_t = now;
     p->seen = true;

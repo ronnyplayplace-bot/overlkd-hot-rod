@@ -845,6 +845,25 @@ static bool p36_load_directional_steering(p36_engine *e) {
     return true;
 }
 
+#ifndef P36_NO_GPU
+static bool hr_transient_projector(const p36_engine *e) {
+    const char *env = getenv("HR_VISION_TIER");
+    return env && !strcmp(env, "1") && e->variant == P36_VARIANT_QWEN4EXP;
+}
+
+static uint64_t hr_projector_bytes(const p36_engine *e) {
+    /* Non-F16 matrices are expanded to F16 in the stream buffer. */
+    uint64_t vision_stream_bytes = e->vision_model.max_tensor_bytes;
+    for (uint64_t i = 0; i < e->vision_model.n_tensors; i++) {
+        const p36_tensor *vt = &e->vision_model.tensors[i];
+        if (vt->ndim < 2) continue;
+        uint64_t f16_bytes = vt->elements * sizeof(uint16_t);
+        if (f16_bytes > vision_stream_bytes) vision_stream_bytes = f16_bytes;
+    }
+    return vision_stream_bytes;
+}
+#endif
+
 /* Map and validate the --vision sidecar (GGUF and BCQ language models). */
 static bool p36_engine_open_vision(p36_engine *e, const p36_engine_options *opt) {
     model_open(&e->vision_model, opt->vision_path, false);
@@ -903,16 +922,8 @@ static bool p36_engine_open_vision(p36_engine *e, const p36_engine_options *opt)
     }
 #endif
 #if !defined(P36_NO_GPU)
-    /* Non-F16 matrices are expanded to F16 in the stream buffer. */
-    uint64_t vision_stream_bytes = e->vision_model.max_tensor_bytes;
-    for (uint64_t i = 0; i < e->vision_model.n_tensors; i++) {
-        const p36_tensor *vt = &e->vision_model.tensors[i];
-        if (vt->ndim < 2) continue;
-        uint64_t f16_bytes = vt->elements * sizeof(uint16_t);
-        if (f16_bytes > vision_stream_bytes) vision_stream_bytes = f16_bytes;
-    }
-    if (e->backend == P36_BACKEND_VULKAN &&
-        !p36_gpu_vision_stream_init(vision_stream_bytes)) {
+    if (!hr_transient_projector(e) && e->backend == P36_BACKEND_VULKAN &&
+        !p36_gpu_vision_stream_init(hr_projector_bytes(e))) {
         fprintf(stderr, "p36: unable to allocate streamed vision weight buffer\n");
         return false;
     }
@@ -925,6 +936,34 @@ static bool p36_engine_open_vision(p36_engine *e, const p36_engine_options *opt)
 int p36_engine_open(p36_engine **out, const p36_engine_options *opt) {
     p36_engine *e;
     if (!out || !opt || !opt->model_path || !opt->model_path[0]) return 1;
+    /* Package 03 reserve. Remove both ways of opening the companion pack
+     * before BCQ plans its arena. Never mutate the caller's router options. */
+    const char *hr_no_mtp = getenv("HR_RESERVE_NO_MTP");
+    p36_engine_options target;
+    if (hr_no_mtp) {
+        const char *fit = getenv("P36_BCQ_FIT");
+        const char *compact = getenv("HR_COMPACT_KV");
+        const char *fixed = getenv("P36_BCQ_FIXED_KV");
+        const char *tier = getenv("HR_KVTIER");
+        const char *blocks = getenv("HR_BCQ_BLOCK_MIB");
+        const char *banks = getenv("HR_BCQ_BANKS");
+        if (strcmp(hr_no_mtp, "1") || opt->backend != P36_BACKEND_VULKAN ||
+            !p36_bcq_is_dir(opt->model_path) || opt->session_count > 1 ||
+            opt->quality || opt->ssd_streaming ||
+            opt->cache_type_k != P36_KV_CACHE_Q8_0 || opt->cache_type_v != P36_KV_CACHE_Q4_0 ||
+            !fit || strcmp(fit, "1") || !compact || strcmp(compact, "1") ||
+            !fixed || strcmp(fixed, "0") || !tier || strcmp(tier, "3072,1024,64,128,1") ||
+            !blocks || strcmp(blocks, "512") || (banks && strcmp(banks, "0")) ||
+            getenv("HR_KVTIER_NO_MTP")) {
+            fprintf(stderr, "HR_RESERVE_NO_MTP rejected configuration\n");
+            return 1;
+        }
+        target = *opt;
+        target.mtp_path = NULL;
+        target.mtp_draft_tokens = 1;
+        target.lookup_k = 0;
+        opt = &target;
+    }
 #ifdef P36_NO_GPU
     if (p36_backend_uses_graph(opt->backend)) return 1;
 #else
@@ -963,7 +1002,7 @@ int p36_engine_open(p36_engine **out, const p36_engine_options *opt) {
     {
         /* HR_LOOKUP_K=N overrides --lookup-k (a launcher may pass a fixed --lookup-k 0;
          * the profile env can turn prompt-lookup rows on). HR_LOOKUP_SWITCH=F: rows only while F exists. */
-        const char *lk = getenv("HR_LOOKUP_K");
+        const char *lk = hr_no_mtp ? NULL : getenv("HR_LOOKUP_K");
         if (lk && lk[0]) e->lookup_k = atoi(lk) > 0 ? atoi(lk) : 0;
     }
     if (e->lookup_k > P36_MTP_MAX_DRAFT) e->lookup_k = P36_MTP_MAX_DRAFT;
@@ -1383,7 +1422,28 @@ static int p36_engine_vision_encode(p36_engine *e, p36_image *image,
         if (err && errlen) snprintf(err, errlen, "vision requires the Vulkan backend");
         return 0;
     }
-    if (!p36_vision_encode_image(e, image, out, err, errlen)) return 0;
+#ifndef P36_NO_GPU
+    /* The server serializes sidecar encodes. Cache hits bypass this path. */
+    const bool transient = hr_transient_projector(e);
+    if (transient) {
+        uint64_t vision_stream_bytes = hr_projector_bytes(e);
+        p36_gpu_trim_scratch();
+        if (!p36_gpu_vision_stream_init(vision_stream_bytes)) {
+            if (err && errlen) snprintf(err, errlen, "cannot allocate vision stream buffer");
+            return 0;
+        }
+        fprintf(stderr, "HR_VISION_TIER transient stream bytes=%llu\n",
+                (unsigned long long)vision_stream_bytes);
+    }
+#endif
+    int encoded = p36_vision_encode_image(e, image, out, err, errlen);
+#ifndef P36_NO_GPU
+    if (transient) {
+        p36_gpu_vision_stream_init(0);
+        p36_gpu_trim_scratch();
+    }
+#endif
+    if (!encoded) return 0;
     if (!p36_vision_grid_supported(e, out, err, errlen)) {
         p36_vision_embedding_free(out);
         return 0;

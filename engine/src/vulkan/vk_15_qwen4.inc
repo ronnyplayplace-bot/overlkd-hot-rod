@@ -311,6 +311,22 @@ int p36_gpu_qsa_pool_qrope_tensor(p36_gpu_tensor *q_out,
     return ok;
 }
 
+/* Narrow only the temporary score matrix. The index, candidate and cold
+ * request rows still cover the entire history and the entire prefill chunk. */
+static uint32_t hr_score_batch(uint64_t bytes, uint32_t max_blocks, uint32_t active, uint32_t *stride) {
+    if (!max_blocks || active > max_blocks) return 0;
+    uint32_t cols = max_blocks;
+    if (bytes < 64ull * max_blocks * sizeof(float) && max_blocks > 32768u) {
+        cols = 32768u;
+        while (cols < active && cols <= UINT32_MAX / 2u) cols *= 2u;
+        if (cols < active || cols > max_blocks) cols = max_blocks;
+    }
+    *stride = cols;
+    uint32_t rows = 64u;
+    while (rows && bytes < (uint64_t)rows * cols * sizeof(float)) rows /= 2u;
+    return rows;
+}
+
 int p36_gpu_qsa_select_and_attn_tensor(p36_gpu_tensor *attn_out,
                                        p36_gpu_tensor *scores_buf,
                                        p36_gpu_tensor *sel_blk,
@@ -335,8 +351,10 @@ int p36_gpu_qsa_select_and_attn_tensor(p36_gpu_tensor *attn_out,
     pthread_mutex_lock(&p36_vk_mu);
     int ok = p36_vk_q4_ready_unlocked();
 
-    /* Step 1+2: Score pooled blocks + exact top-512 radix select in sub-batches of 64 tokens */
-    const uint32_t batch_cap = 64u;
+    /* Step 1+2: Score pooled blocks + exact top-512 radix select in sub-batches of up to 64 tokens */
+    uint32_t score_stride = 0;
+    const uint32_t batch_cap = hr_score_batch(scores_buf->bytes, max_blocks, n_blocks_all, &score_stride);
+    if (!batch_cap) ok = 0;
     for (uint32_t t0 = 0u; ok && t0 < n_tok; t0 += batch_cap) {
         const uint32_t bm_tot = (n_tok - t0 < batch_cap) ? (n_tok - t0) : batch_cap;
         const uint32_t n_blk = (pos0 + t0 + bm_tot) >> 2u;
@@ -344,7 +362,7 @@ int p36_gpu_qsa_select_and_attn_tensor(p36_gpu_tensor *attn_out,
             const bool use_m8 = (bm_tot >= 4u);
             const uint32_t bm = use_m8 ? 8u : 1u;
             struct { uint32_t pos0, t0, batch_m, n_blocks, score_stride, p0, p1, p2; } spc = {
-                pos0, t0, bm_tot, n_blk, max_blocks, 0u, 0u, 0u
+                pos0, t0, bm_tot, n_blk, score_stride, 0u, 0u, 0u
             };
             const p36_gpu_tensor *sb[4] = { idx_q, kpool_q8, kpool_sc, scores_buf };
             ok = p36_vk_run_unlocked(use_m8 ? "qsa_score_m8" : "qsa_score_m1",
@@ -357,7 +375,7 @@ int p36_gpu_qsa_select_and_attn_tensor(p36_gpu_tensor *attn_out,
              * reads the scores again, so the 64-row score buffer is free for the next batch.  The tier only selects
              * once blocks have left the ring, i.e. far beyond 512 blocks. */
             struct { uint32_t pos0, t0, batch_m, score_stride, k, band, ring_lo, ring; } spc2 = {
-                pos0, t0, bm_tot, max_blocks, p36_hr_core_k ? p36_hr_core_k : 64u, p36_hr_tier_band,
+                pos0, t0, bm_tot, score_stride, p36_hr_core_k ? p36_hr_core_k : 64u, p36_hr_tier_band,
                 p36_hr_tier_ring_lo, p36_hr_tier_ring_blocks
             };
             const p36_gpu_tensor *sb2[2] = { scores_buf, p36_hr_tier_want };
@@ -367,14 +385,14 @@ int p36_gpu_qsa_select_and_attn_tensor(p36_gpu_tensor *attn_out,
         }
         if (ok && n_blk > 512u && !hr_tier && p36_hr_core_k) {
             struct { uint32_t pos0, t0, batch_m, score_stride, k; float tau; uint32_t mask, pad; } cpc = {
-                pos0, t0, bm_tot, max_blocks, p36_hr_core_k, p36_hr_core_tau, 0u, 0u
+                pos0, t0, bm_tot, score_stride, p36_hr_core_k, p36_hr_core_tau, 0u, 0u
             };
             const p36_gpu_tensor *cb[2] = { scores_buf, sel_blk };
             ok = p36_vk_run_unlocked("qsa_corecut", &p36_vk_qsa_corecut, cb, &cpc, sizeof(cpc), bm_tot, 1u, 1u);
         }
         if (ok) {
             struct { uint32_t pos0, t0, batch_m, score_stride; } tpc = {
-                pos0, t0, bm_tot, max_blocks
+                pos0, t0, bm_tot, score_stride
             };
             const p36_gpu_tensor *tb[2] = { scores_buf, sel_blk };
             ok = p36_vk_run_unlocked("qsa_topk", &p36_vk_qsa_topk, tb, &tpc, sizeof(tpc),

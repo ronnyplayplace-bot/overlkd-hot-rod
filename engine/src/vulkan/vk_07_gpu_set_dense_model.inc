@@ -371,6 +371,11 @@ int p36_gpu_matmul_bf16_scaled_tensor(p36_gpu_tensor *out,
 }
 
 int p36_gpu_vision_stream_init(uint64_t max_weight_bytes) {
+    if (!max_weight_bytes) {
+        p36_gpu_tensor_free(p36_vk_vision_weight);
+        p36_vk_vision_weight = NULL;
+        return 1;
+    }
     if (p36_vk_vision_weight && p36_vk_vision_weight->bytes >= max_weight_bytes)
         return 1;
     p36_gpu_tensor_free(p36_vk_vision_weight);

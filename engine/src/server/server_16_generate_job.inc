@@ -69,7 +69,12 @@ static void generate_job(server *s, server_slot *slot, job *j) {
     const bool multimodal = j->req.image_count != 0;
     const int request_ctx = multimodal ? p36_session_vision_ctx(slot->session)
                                        : p36_session_ctx(slot->session);
-    if ((continued_vision || multimodal) && request_exceeds_context(&j->req, request_ctx)) {
+    /* Check the actual rendered request including image pads and tool history. */
+    const int image_reserve = j->req.max_tokens < 4096 ? j->req.max_tokens : 4096;
+    const char *vision_tier = getenv("HR_VISION_TIER");
+    const bool short_image = multimodal && vision_tier && !strcmp(vision_tier, "1") &&
+                             image_reserve > 0 && request_ctx - j->req.prompt.len < image_reserve;
+    if (short_image || ((continued_vision || multimodal) && request_exceeds_context(&j->req, request_ctx))) {
         http_error_context_length_exceeded(j->fd, &j->req, j->req.prompt.len,
                                            request_ctx);
         return;
@@ -145,8 +150,12 @@ static void generate_job(server *s, server_slot *slot, job *j) {
     const int prompt_tokens = prompt_for_sync->len;
     /* Byte-prefix reuse can restore hidden thinking or a longer tokenization.
      * Check the actual length before reserving KV and keep one generation slot. */
-    if (multimodal && prompt_tokens >= request_ctx) {
+    const char *min_reply = getenv("HR_MIN_REPLY");
+    const int reserve = min_reply && !strcmp(min_reply, "1024") && j->req.kind == REQ_CHAT
+        ? (j->req.max_tokens < 1024 ? j->req.max_tokens : 1024) : 0;
+    if (prompt_tokens >= request_ctx || request_ctx - prompt_tokens < reserve) {
         http_error_context_length_exceeded(j->fd, &j->req, prompt_tokens, request_ctx);
+        free(disk_cache_path);
         p36_tokens_free(&effective_prompt);
         return;
     }
@@ -168,6 +177,7 @@ static void generate_job(server *s, server_slot *slot, job *j) {
         .has_tools = j->req.has_tools,
         .t0 = t0,
     };
+    hr_progress_write(cached, prompt_tokens, cached);
     snprintf(progress.ctx, sizeof(progress.ctx), "%s", ctx_span);
     char req_flags[64];
     log_flags(req_flags, sizeof(req_flags), j->req.has_tools, false, false, false);
@@ -255,6 +265,7 @@ static void generate_job(server *s, server_slot *slot, job *j) {
     }
     p36_session_set_progress(slot->session, NULL, NULL);
     p36_session_set_cancel(slot->session, NULL, NULL);
+    hr_progress_write(prompt_tokens, prompt_tokens, progress.cached_tokens);
     if (progress.cached_tokens != cached) {
         snprintf(ctx_span, sizeof(ctx_span), "%s", progress.ctx);
         trace_event(s, trace_id, "prefill base: cached_tokens=%d", progress.cached_tokens);

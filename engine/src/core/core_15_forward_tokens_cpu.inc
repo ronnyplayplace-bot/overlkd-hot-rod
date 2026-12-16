@@ -731,6 +731,51 @@ static bool p36_vulkan_prepare_attn_heads(p36_gpu_tensor *dst,
     return p36_vulkan_rope_heads(dst, n_head, pos0, n_tok, positions, quality);
 }
 
+/* Qwen4 compact profile only. The sidecar, image cache and M-RoPE are
+ * unchanged. Never expand the advertised limit on an unsupported profile. */
+static bool hr_vision_tier(void) {
+    const char *tier = getenv("HR_VISION_TIER");
+    const char *compact = getenv("HR_COMPACT_KV");
+    return tier && !strcmp(tier, "1") && compact && !strcmp(compact, "1") &&
+           hrt_on() && hrt.R == 3072 && hrt.C == 1024 && hrt.sync_pf;
+}
+
+static int hr_vision_limit(int ctx) {
+    const char *setting = getenv("HR_VISION_CONTEXT");
+    char *end = NULL;
+    long limit = setting ? strtol(setting, &end, 10) : 65536;
+    if ((setting && *end) || limit < 12288 || limit > 65536) limit = 12288;
+    return ctx < limit ? ctx : (int)limit;
+}
+
+/* Called after hrt_forward_begin has persisted rows about to be overwritten.
+ * K already has the image-grid or shifted text rotation. Split only if the
+ * physical ring end bisects a batch. Views refer to the unquantized inputs,
+ * never to cache memory (the cold slots follow the ring). */
+static bool hr_vision_store(p36_vulkan_full_attn_cache *cache,
+                            const p36_gpu_tensor *k, const p36_gpu_tensor *v,
+                            uint32_t pos, uint32_t n, uint32_t ring) {
+    if (!ring || ring > cache->cap || !n || n > ring) return false;
+    const uint32_t kw = P36_N_HEAD_KV * P36_N_HEAD_DIM;
+    const uint32_t vw = P36_N_HEAD_KV * P36_N_VALUE_DIM;
+    const uint32_t start = pos % ring;
+    const uint32_t first = n < ring - start ? n : ring - start;
+    if (!p36_gpu_attn_kv_store_tensor(cache->k, cache->v, k, v, start, first, ring,
+                                     kw, vw, cache->type_k, cache->type_v,
+                                     cache->k_row_bytes, cache->v_row_bytes)) return false;
+    if (first == n) return true;
+    const uint64_t kb = kw * sizeof(float), vb = vw * sizeof(float);
+    p36_gpu_tensor *kt = p36_gpu_tensor_view(k, first * kb, (n - first) * kb);
+    p36_gpu_tensor *vt = p36_gpu_tensor_view(v, first * vb, (n - first) * vb);
+    bool ok = kt && vt &&
+              p36_gpu_attn_kv_store_tensor(cache->k, cache->v, kt, vt, 0, n - first, ring,
+                                           kw, vw, cache->type_k, cache->type_v,
+                                           cache->k_row_bytes, cache->v_row_bytes);
+    p36_gpu_tensor_free(kt);
+    p36_gpu_tensor_free(vt);
+    return ok;
+}
+
 static bool p36_forward_full_attn_vulkan_model(p36_vulkan_runtime *rt,
                                                const p36_model *m,
                                                const p36_layer_weights *l,
@@ -791,11 +836,10 @@ static bool p36_forward_full_attn_vulkan_model(p36_vulkan_runtime *rt,
                    ((il < P36_N_LAYER && cache == &rt->full[il]) ||
                     (il == P36_N_LAYER && cache == &rt->mtp_full && !getenv("HR_KVTIER_NO_MTP")));
     uint32_t hr_li = 0;
-    /* Image grids and the text following them need shifted RoPE. The tier's
-     * fused store assumes scalar positions. While every row is resident its
-     * physical address is still the absolute position: use the existing
-     * unfused dense path, never a modulo write or a sparse image index. */
-    if (hr_tier && (positions || rope_pos0 != pos0)) {
+    const bool shifted = positions || rope_pos0 != pos0;
+    const bool vision_tier = hr_tier && shifted && hr_vision_tier();
+    if (vision_tier && (pos0 > 65536u || n_tok > 65536u - pos0)) return false;
+    if (hr_tier && shifted && !vision_tier) {
         if (pos0 > 4u * hrt.R || n_tok > 4u * hrt.R - pos0 ||
             pos0 > cache->cap || n_tok > cache->cap - pos0) return false;
         hr_tier = false;
@@ -845,12 +889,16 @@ static bool p36_forward_full_attn_vulkan_model(p36_vulkan_runtime *rt,
                        cache->k_row_bytes, cache->v_row_bytes)) {
             /* Fused quantized KV store succeeded */
         } else {
-            if (hr_tier) { p36_hr_tier_ring_rows = 0; return false; }
+            p36_hr_tier_ring_rows = 0;
+            if (hr_tier && !vision_tier) return false;
             if (!p36_vulkan_prepare_attn_heads(rt->attn_k, rt->attn_k, m, l->attn_k_norm,
                                                P36_N_HEAD_DIM, P36_N_HEAD_KV,
                                                rope_pos0, n_tok, positions,
                                                quality)) return false;
-            if (!p36_gpu_attn_kv_store_tensor(cache->k, cache->v,
+            if (vision_tier) {
+                if (!hr_tier || !hr_vision_store(cache, rt->attn_k, rt->attn_v,
+                                                 pos0, n_tok, 4u * hrt.R)) return false;
+            } else if (!p36_gpu_attn_kv_store_tensor(cache->k, cache->v,
                                               rt->attn_k, rt->attn_v,
                                               pos0, n_tok, cache->cap,
                                               P36_N_HEAD_KV * P36_N_HEAD_DIM,
@@ -869,11 +917,16 @@ static bool p36_forward_full_attn_vulkan_model(p36_vulkan_runtime *rt,
                        g_p36_qwen4.layer[il].idx_q_proj != NULL &&
                        g_p36_qwen4.layer[il].idx_q_norm != NULL &&
                        g_p36_qwen4.layer[il].idx_k_norm != NULL &&
-                       !positions && rope_pos0 == pos0 && !quality && !rt->clover_preview);
+                       (!shifted || vision_tier) && !quality && !rt->clover_preview);
+    if (vision_tier && !qsa_active) return false;
     bool attn_ok = true;
     if (qsa_active) {
         const p36_qwen4_layer *ql = &g_p36_qwen4.layer[il];
-        const bool qsa_need_sparse = (pos0 + n_tok > 2048u);
+        /* Populate index keys at logical sequence offsets from the first
+         * image row. Keep dense image attention until the first eviction.
+         * M-RoPE belongs to attention Q/K, never to the physical ring offset. */
+        const bool qsa_need_sparse = pos0 + n_tok > 2048u &&
+                                     (!vision_tier || hrt.ring_lo > 0u);
         const p36_gpu_tensor *q_in = rt->qsa_qk;
         const p36_gpu_tensor *k_in = rt->qsa_qk;
         uint32_t q_stride = 640u, k_stride = 640u, k_off = 512u;
@@ -913,7 +966,7 @@ static bool p36_forward_full_attn_vulkan_model(p36_vulkan_runtime *rt,
             bool hr_synced = false;
             /* while nothing has left the ring (slot == block for every block) the production selection is exact:
              * the tier costs nothing until the context outgrows the ring, then it takes over without a new prefill */
-            const bool hr_sel = hr_tier && hrt.ring_lo > 0u;
+            const bool hr_sel = hr_tier && hrt_lo(hr_li) > 0u;
             if (hr_sel) {
                 hrt_layer_bind(hr_li, pos0, n_tok);
                 if ((n_tok > P36_MTP_MAX_DRAFT && hrt.sync_pf) || hrt.det) {
@@ -947,6 +1000,7 @@ static bool p36_forward_full_attn_vulkan_model(p36_vulkan_runtime *rt,
             if (hr_sel) {
                 if (!hr_synced) hrt.L[hr_li].want_rows = n_tok;
                 hrt_layer_unbind();
+                if (hrt.failed) attn_ok = false;
             } else {
                 p36_hr_core_k = 0; p36_hr_core_tau = 0.0f;
             }

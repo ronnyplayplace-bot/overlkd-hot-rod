@@ -8,33 +8,21 @@
 
 Local AI for game development on AMD BC-250. **HOT ROD** is OVERLKD Studio’s project to make repurposed hardware useful for everyday coding, rapid prototyping, and iteration. It combines a Vulkan inference engine, local clients, and an enclosure designed around the board.
 
-**v1.2.0 · engine source + HOTROD-CODER v2 model · AMD BC-250 · Vulkan · Linux**
+**v1.3.0 · HOTROD-CODER v2 Large · 128K to 1M · AMD BC-250 · Vulkan · Linux**
 
 [Install](INSTALL.md) · [Engine](#engine-and-model) · [Benchmark kit](#quickstart) · [Benchmarks](#benchmarks) · [Hugging Face evaluation](https://huggingface.co/spaces/overlkd/hot-rod-development-preview) · [Roadmap](#roadmap) · [Credits](THIRD_PARTY.md) · [Discover our games & software](#discover-our-games--software)
 
 ## Engine and model
 
-The HOT ROD engine is public: [`engine/`](engine/) holds the complete source of
-the engine we run every day, a fork of [PreonStar](https://github.com/Trecto34/PreonStar)
-(MIT) tuned for one AMD BC-250. The recommended model,
-[**HOTROD-CODER v2 (BCQ)**](https://huggingface.co/overlkd/HOTROD-CODER-v2-BCQ),
-is on Hugging Face ([v1](https://huggingface.co/overlkd/HOTROD-CODER-v1-BCQ) stays available).
-Check the requirements in [INSTALL.md](INSTALL.md) before you download its 25.1 GB.
+[**HOTROD-CODER v2 Large**](https://huggingface.co/overlkd/HOTROD-CODER-v2-Large-BCQ) runs locally on a 16 GB BC-250 with the [Vulkan engine](engine/) and NVMe storage. The [smaller v2](https://huggingface.co/overlkd/HOTROD-CODER-v2-BCQ) and its [v1.2.0 instructions](https://github.com/ronnyplayplace-bot/overlkd-hot-rod/blob/v1.2.0/INSTALL.md) remain available.
 
-### What changed in v1.2.0
+### What changed in v1.3.0
 
-You can now send a screenshot alongside code or a tool result. Use the same v2 weights for text and images. For screenshots, add the separate F16 projector from the [installation guide](INSTALL.md). The server checks image identity before reusing a conversation, even when two screenshots have the same dimensions.
+Start at **128K with MTP** for everyday coding. Restart with `--context 256K`, `512K` or `1M` to trade speculative decoding for memory headroom. The optional [Pi client](client/) quotes matching lines from long pasted sources and handles screenshots in a separate 65,536-position window.
 
-| Everyday profile on a 16 GB BC-250 | Total positions | Requirements |
-| --- | ---: | --- |
-| Text and code | 131,072 | HOTROD-CODER v2 and an NVMe tier directory |
-| Requests with screenshots | 65,536 | The same setup plus the projector, up to four PNG or JPEG files |
+In one growing, indexed Pi session the engine processed 1,027,824 input positions, reusing 531,952. That step took **34 min 59 s**. The next two answers took 24.9 and 16.5 seconds. A cold million-token request and unaided recall across the entire history remain unverified.
 
-History, input, thinking and output share the limit. The guide uses 512 MiB allocation targets and streams projector weights. This release also fixes boolean tool arguments, handles quoted thinking controls and corrects prefix accounting.
-
-**Experimental lab results only (256K, 512K and 1M).** The longer text tests used a research build. The 1M test continued a cached conversation. These results do not establish reliable everyday use at those lengths or a cold 1M prompt.
-
-[Build and test v1.2.0](INSTALL.md) · [Release notes](https://github.com/ronnyplayplace-bot/overlkd-hot-rod/releases/tag/v1.2.0) · [Engine settings and earlier measurements](engine/HOTROD.md) · [Changelog](CHANGELOG.md)
+[Install and switch profiles](INSTALL.md) · [Measurements and limitations](INSTALL.md#measurements) · [Changelog](CHANGELOG.md)
 
 ## Supported hardware
 
@@ -119,11 +107,11 @@ These reports document separate model and workload configurations. See the indiv
 
 | Track | Status |
 | --- | --- |
-| **STABLE** | v1.2.0 is our daily engine with HOTROD-CODER v2, 128K text and optional screenshots at 64K. |
+| **STABLE** | v1.3.0 defaults to 128K with MTP. Larger contexts are manual options. |
 | **LAB** | Adaptive MTP widths have serial-equivalence evidence on a narrow workload. Long-context allocation, separate API and client checks, and broader independent quality checks are ongoing. |
 | **V1** | Deliver the complete reproducible engine and local tooling, a Studio quantization with documented lineage and independent validation, a clean installer with rollback, and a physically fit-tested printable enclosure with validated cooling. Qualify agreed throughput, latency, context, memory and quality milestones on representative workloads. |
 
-This repository includes the engine source, the benchmark kit, TraceCheck, methodology, roadmap and attribution; the HOTROD-CODER v2 and v1 weights are on Hugging Face. The installer, our request router and agent tooling, and the enclosure files are V1 candidates. Their release depends on reproducibility, independent testing, and component-level rights clearance.
+This repository includes the engine source, the benchmark kit, TraceCheck, methodology, roadmap and attribution; the HOTROD-CODER v2 and v1 weights are on Hugging Face. The installer, our private request router and full agent environment, and the enclosure files are V1 candidates. Their release depends on reproducibility, independent testing, and component-level rights clearance.
 
 ## Credits and terms
 

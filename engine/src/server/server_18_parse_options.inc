@@ -2730,6 +2730,20 @@ static void test_api_parsers_reject_nonfinite_numbers(void) {
         &r, err, sizeof(err)));
 }
 
+static void test_completion_cache_prompt_bool(void) {
+    request r;
+    char err[160];
+
+    TEST_ASSERT(!parse_completion_request(NULL, NULL,
+        "{\"cache_prompt\":\"false\"}", 128, 4096,
+        &r, err, sizeof(err)));
+    TEST_ASSERT(!strcmp(err, "invalid JSON request"));
+    TEST_ASSERT(!parse_completion_request(NULL, NULL,
+        "{\"cache_prompt\":false}", 128, 4096,
+        &r, err, sizeof(err)));
+    TEST_ASSERT(!strcmp(err, "missing prompt"));
+}
+
 static void test_api_parsers_reject_malformed_duplicate_strings(void) {
     request r;
     char err[160];
@@ -5614,6 +5628,7 @@ static void p36_server_unit_tests_run(void) {
     test_json_string_handles_surrogates();
     test_json_owned_replacement_is_atomic();
     test_api_parsers_reject_nonfinite_numbers();
+    test_completion_cache_prompt_bool();
     test_api_parsers_reject_malformed_duplicate_strings();
     test_model_metadata_clamps_completion_to_context();
     test_gguf_counts_are_rejected_before_allocation();

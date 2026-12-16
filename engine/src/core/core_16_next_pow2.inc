@@ -120,9 +120,123 @@ static int bpe_rank(const p36_vocab *vocab, const owned_str *a, const owned_str 
     return rank;
 }
 
+/* Long pieces: exactly the same greedy merges, without rescanning all pairs.
+ * An active symbol covers encoded[offset .. offset(next)). Its initial index
+ * is stable and gives the original left-to-right tie break. Each live left
+ * endpoint owns at most one heap entry. Remove invalidated pairs eagerly. */
+typedef struct {
+    uint32_t offset;
+    int prev, next, slot, rank;
+} bpe_link;
+
+typedef struct {
+    const p36_vocab *vocab;
+    char *bytes;
+    bpe_link *links;
+    int *heap;
+    int len;
+} bpe_work;
+
+static bool bpe_less(const bpe_work *w, int a, int b) {
+    int ra = w->links[a].rank, rb = w->links[b].rank;
+    return ra < rb || (ra == rb && a < b);
+}
+
+static void bpe_place(bpe_work *w, int slot, int i) {
+    w->heap[slot] = i;
+    w->links[i].slot = slot;
+}
+
+static void bpe_fix(bpe_work *w, int slot, int i) {
+    while (slot > 0) {
+        int p = (slot - 1) / 2;
+        if (!bpe_less(w, i, w->heap[p])) break;
+        bpe_place(w, slot, w->heap[p]);
+        slot = p;
+    }
+    while (slot < w->len / 2) {
+        int c = 2 * slot + 1;
+        if (c + 1 < w->len && bpe_less(w, w->heap[c + 1], w->heap[c])) c++;
+        if (!bpe_less(w, w->heap[c], i)) break;
+        bpe_place(w, slot, w->heap[c]);
+        slot = c;
+    }
+    bpe_place(w, slot, i);
+}
+
+static void bpe_drop(bpe_work *w, int i) {
+    if (i < 0 || w->links[i].slot < 0) return;
+    int slot = w->links[i].slot;
+    w->links[i].slot = -1;
+    --w->len;
+    if (slot < w->len) bpe_fix(w, slot, w->heap[w->len]);
+}
+
+static owned_str bpe_span(const bpe_work *w, int i) {
+    const bpe_link *node = &w->links[i];
+    return (owned_str){w->bytes + node->offset, w->links[node->next].offset - node->offset};
+}
+
+static void bpe_add(bpe_work *w, int i) {
+    if (i < 0) return;
+    int right = w->links[i].next;
+    if (w->links[right].next < 0) return; /* end sentinel */
+    owned_str a = bpe_span(w, i), b = bpe_span(w, right);
+    int rank = bpe_rank(w->vocab, &a, &b);
+    if (rank < 0 || rank == INT32_MAX) return;
+    w->links[i].rank = rank;
+    int slot = w->len++;
+    bpe_fix(w, slot, i);
+}
+
+static void bpe_emit_symbol(const p36_vocab *vocab, owned_str s, token_vec *out) {
+    int token = -1;
+    if (table_get(&vocab->token_to_id, s.ptr, s.len, &token)) {
+        p36_tokens_push(out, token);
+    } else {
+        for (uint64_t j = 0; j < s.len; j++) {
+            if (table_get(&vocab->token_to_id, s.ptr + j, 1, &token))
+                p36_tokens_push(out, token);
+        }
+    }
+}
+
+static void bpe_emit_long(const p36_vocab *vocab, char *bytes, int n, token_vec *out) {
+    /* byte_encode emits exactly one UTF-8 codepoint per input byte. */
+    bpe_work w = {vocab, bytes, xcalloc((size_t)n + 1, sizeof(bpe_link)),
+                  xmalloc((size_t)n * sizeof(int)), 0};
+    uint32_t offset = 0;
+    for (int i = 0; i < n; ++i) {
+        w.links[i] = (bpe_link){offset, i - 1, i + 1, -1, -1};
+        offset += (uint32_t)utf8_len_from_first_byte((uint8_t)bytes[offset]);
+    }
+    w.links[n] = (bpe_link){offset, n - 1, -1, -1, -1};
+    for (int i = 0; i + 1 < n; ++i) bpe_add(&w, i);
+    while (w.len) {
+        int a = w.heap[0], b = w.links[a].next;
+        int left = w.links[a].prev, right = w.links[b].next;
+        bpe_drop(&w, a);
+        bpe_drop(&w, b);
+        bpe_drop(&w, left);
+        w.links[a].next = right;
+        w.links[right].prev = a;
+        bpe_add(&w, left);
+        bpe_add(&w, a);
+    }
+    for (int i = 0; i != n; i = w.links[i].next)
+        bpe_emit_symbol(vocab, bpe_span(&w, i), out);
+    free(w.heap);
+    free(w.links);
+}
+
 static void bpe_emit_piece(const p36_vocab *vocab, p36_str raw_piece, token_vec *out) {
     uint64_t encoded_len = 0;
     char *encoded = byte_encode(raw_piece, &encoded_len);
+    if (raw_piece.len >= 128 && raw_piece.len < INT32_MAX && encoded_len <= UINT32_MAX) {
+        bpe_emit_long(vocab, encoded, (int)raw_piece.len, out);
+        free(encoded);
+        return;
+    }
     int n_sym = 0;
     int cap_sym = 32;
     owned_str *sym = xcalloc((size_t)cap_sym, sizeof(sym[0]));
@@ -164,16 +278,7 @@ static void bpe_emit_piece(const p36_vocab *vocab, p36_str raw_piece, token_vec 
     }
 
     for (int i = 0; i < n_sym; i++) {
-        int token = -1;
-        if (table_get(&vocab->token_to_id, sym[i].ptr, sym[i].len, &token)) {
-            p36_tokens_push(out, token);
-        } else {
-            for (uint64_t j = 0; j < sym[i].len; j++) {
-                if (table_get(&vocab->token_to_id, sym[i].ptr + j, 1, &token)) {
-                    p36_tokens_push(out, token);
-                }
-            }
-        }
+        bpe_emit_symbol(vocab, sym[i], out);
         free(sym[i].ptr);
     }
     free(sym);

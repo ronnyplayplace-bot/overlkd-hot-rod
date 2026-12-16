@@ -21,3 +21,7 @@ Build tools that are not part of this repository: a C compiler, GNU make, glslan
 ## Kits
 
 The Benchmark Kit and TraceCheck include original Python tools. [Benchmark Kit license](benchmark-kit/LICENSE) · [TraceCheck license](tracecheck/LICENSE). Apache-2.0 applies to the Python files in these two kits. OVERLKD Studio retains its rights in the project marks, banner, documentation and benchmark data. Steam links lead to official storefronts. Upstream files are subject to their own terms.
+
+## v1.3.0
+
+The HOT ROD launcher and portable client are distributed under the MIT terms in [engine/LICENSE](engine/LICENSE), copyright 2026 OVERLKD Studio. Node.js, Pi and the optional projector are installed separately. [HOTROD-CODER v2 Large](https://huggingface.co/overlkd/HOTROD-CODER-v2-Large-BCQ) is a separate Apache-2.0 model distribution with its own license and notice.

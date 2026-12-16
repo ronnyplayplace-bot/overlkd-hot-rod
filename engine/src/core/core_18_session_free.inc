@@ -297,7 +297,9 @@ static int p36_session_prefill_range(p36_session *s, const p36_tokens *prompt, i
 int p36_session_vision_ctx(const p36_session *s) {
     if (!s) return 0;
 #ifndef P36_NO_GPU
-    /* Cold slots are indexed by the sparse text path, never by dense image attention. */
+    if (s->engine && s->engine->variant == P36_VARIANT_QWEN4EXP && hr_vision_tier())
+        return hr_vision_limit(s->ctx_size);
+    /* Without vision indexing only the contiguous part of the ring is safe. */
     if (s->engine && s->engine->variant == P36_VARIANT_QWEN4EXP &&
         hrt_on() && 4ull * hrt.R < (uint64_t)s->ctx_size)
         return (int)(4ull * hrt.R);
@@ -468,6 +470,8 @@ static bool p36_hr_anchor_restore_for(p36_session *s, int max_pos, int need_len)
          * chunk-start anchor followed by prefill.  A prompt-end anchor followed by prefill gave a wrong state in the
          * test (cause not found yet), so that combination is not used. */
         if (a->has_logits ? a->pos != need_len : a->pos >= need_len) continue;
+        /* The anchor stores frontier state, not the partial KV block. */
+        if ((uint32_t)a->pos / 4u < hrt.ring_lo || (uint32_t)a->pos / 4u < hrt.head_lo) continue;
         if (!best || a->pos > best->pos) best = a;
     }
     if (!best) return false;

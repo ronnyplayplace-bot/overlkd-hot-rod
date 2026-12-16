@@ -11,6 +11,10 @@ The Git history shows the exact split: the first engine commit is the unchanged
 upstream subset, followed by the vendored Vulkan headers, the HOT ROD kernels
 and the HOT ROD runtime.
 
+## v1.3.0
+
+Use the [launcher](../hotrod) for v2 Large. The 128K default enables MTP. The three longer settings enable HR_RESERVE_NO_MTP, HR_KVTIER_REFILL and HR_KVTIER_COMPACT_WANT. The [guide](../INSTALL.md) lists the manual limits and results. The historical configurations below belong to earlier releases.
+
 ## v1.2.0 daily profile
 
 Start with the [current launch command](../INSTALL.md#4-start-the-server). The table below includes earlier tuning profiles. Keep their settings separate.
@@ -18,7 +22,7 @@ Start with the [current launch command](../INSTALL.md#4-start-the-server). The t
 - Set `HR_BCQ_BLOCK_MIB=512` for smaller weight allocations. The default is 2,048 MiB. A single weight may require more than the target.
 - For screenshots add `--vision` with the separate Qwen4 F16 projector and set `HR_VISION_STREAM=1`. The 131,072-position text profile allows 65,536 total positions when images are present. Image turns release text prefix snapshots and run without speculation.
 - Use an explicit `thinking_budget` within `max_tokens`. Tool schemas with a boolean parameter accept capitalized XML true and false values. [Details and limits](../CHANGELOG.md).
-- 256K, 512K and 1M are experimental text-only lab results. The 1M run reused cached history.
+- In v1.2.0 the longer profiles were lab-only. The 1M run reused cached history.
 
 ## What HOT ROD adds
 

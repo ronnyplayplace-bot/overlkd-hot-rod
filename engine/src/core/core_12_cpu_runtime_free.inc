@@ -326,7 +326,7 @@ extern void (*p36_hr_tier_batch_cb)(uint32_t t0, uint32_t n);
 
 enum { HRT_LAYERS = 16, HRT_PAGE = 4096, HRT_NONE = 0xffffffffu, HRT_THREADS = 32,
        HRT_WROW = 1024, HRT_WCOLD = 256 };   /* candidate row of qsa_tier_cand: the first HRT_WCOLD entries are the wish list */
-typedef struct hrt_job { struct hrt_job *next; uint32_t li, blk, gen; uint8_t *page; } hrt_job;
+typedef struct hrt_job { struct hrt_job *next; uint32_t li, blk, gen; bool read_ok; uint8_t *page; } hrt_job;
 typedef struct {
     uint32_t *tab;            /* host copy of the cold table: block -> slot (>= R) or HRT_NONE */
     uint32_t dirty[1024];     /* changed entries since the last upload */
@@ -343,6 +343,8 @@ typedef struct {
 static struct {
     int state;                /* 0 unknown, 1 off, 2 on */
     uint32_t R, C, K, band, sync_pf, max_blocks, n_layers, n_main;   /* n_layers includes the MTP head (last) */
+    bool defer_writes, failed;
+    uint32_t head_lo;
     uint32_t det;             /* HR_KVTIER_DET=1 (test switch): selection independent of what happens to be resident */
     uint32_t il_of[HRT_LAYERS];
     hrt_layer L[HRT_LAYERS];
@@ -352,13 +354,16 @@ static struct {
     uint32_t ring_hi, ring_lo, persist_hi, gen;   /* ring_lo: blocks >= ring_lo are still in the ring */
     uint8_t *iobuf;
     p36_gpu_tensor *g_want_all;   /* one tensor for the wish lists of all layers: one readback per forward */
-    uint32_t want_cap;            /* rows per layer */
+    p36_gpu_tensor *g_want_prefill;   /* shared by synchronous layer calls */
+    uint32_t want_cap;               /* async rows retained per layer */
     pthread_mutex_t mu;
     pthread_cond_t cv, cv_done;
     hrt_job *q_head, *q_tail, *done;
     uint32_t inflight;
     pthread_t th[HRT_THREADS];
     bool threads;
+    bool refill;
+    uint64_t offered, added, missing, installed;
     uint64_t n_async, n_sync, n_persist, n_evict, n_fwd;
     double ms_sync, ms_gpu, ms_persist, ms_apply, ms_want, ms_begin;   /* ms_gpu: wait for the GPU before a wish list can be read */
 } hrt;
@@ -399,6 +404,10 @@ static bool hrt_on(void) {
                  * core before selecting, wish list = core, and only ring blocks fill the remaining slots.  The
                  * selection is then a function of the scores alone.  Default stays: decode never waits. */
                 const char *de = getenv("HR_KVTIER_DET");
+                const char *defer = getenv("HR_KVTIER_DEFER");
+                hrt.defer_writes = defer && !strcmp(defer, "1");
+                const char *fill = getenv("HR_KVTIER_REFILL");
+                hrt.refill = fill && !strcmp(fill, "1");
                 hrt.det = de && de[0] == '1';
                 if (hrt.det) { hrt.band = hrt.K; hrt.sync_pf = 1; }
             } else fprintf(stderr, "HR_KVTIER: bad value '%s' (R,C,K,BAND[,SYNCPF]; R >= 1024 multiple of 128, C >= 1024, K <= 128, K <= BAND <= 256): off\n", e);
@@ -413,7 +422,7 @@ static p36_vulkan_full_attn_cache *hrt_cache(p36_vulkan_runtime *rt, uint32_t li
 /* first block of a layer that is read from the ring.  The MTP head writes draft rows a few positions ahead of the
  * committed text, i.e. over the oldest ring blocks: for the head those count as cold already. */
 static uint32_t hrt_lo(uint32_t li) {
-    return hrt.ring_lo ? hrt.ring_lo + (hrt.il_of[li] >= P36_N_LAYER ? 8u : 0u) : 0u;
+    return hrt.il_of[li] >= P36_N_LAYER ? hrt.head_lo : hrt.ring_lo;
 }
 
 static void *hrt_worker(void *arg) {
@@ -426,7 +435,9 @@ static void *hrt_worker(void *arg) {
         if (!hrt.q_head) hrt.q_tail = NULL;
         pthread_mutex_unlock(&hrt.mu);
         const off_t off = ((off_t)j->li * hrt.max_blocks + j->blk) * HRT_PAGE;
-        if (pread(hrt.fd, j->page, HRT_PAGE, off) != HRT_PAGE) j->gen = 0;      /* dropped on apply */
+        ssize_t got;
+        do { got = pread(hrt.fd, j->page, HRT_PAGE, off); } while (got < 0 && errno == EINTR);
+        j->read_ok = (got == HRT_PAGE);
         pthread_mutex_lock(&hrt.mu);
         j->next = hrt.done; hrt.done = j;
         if (--hrt.inflight == 0) pthread_cond_broadcast(&hrt.cv_done);
@@ -436,8 +447,9 @@ static void *hrt_worker(void *arg) {
 }
 static void hrt_enqueue(uint32_t li, uint32_t blk) {
     hrt_job *j = malloc(sizeof(*j));
-    if (!j) return;
-    if (posix_memalign((void **)&j->page, HRT_PAGE, HRT_PAGE)) { free(j); return; }
+    if (!j || posix_memalign((void **)&j->page, HRT_PAGE, HRT_PAGE)) {
+        free(j); hrt.failed = true; return;
+    }
     j->li = li; j->blk = blk; j->gen = hrt.gen; j->next = NULL;
     hrt.L[li].pend[blk] = hrt.gen;
     pthread_mutex_lock(&hrt.mu);
@@ -460,7 +472,8 @@ static void hrt_flush_tabs(void) {
         hrt_layer *L = &hrt.L[li];
         if (!L->tab_dirty) continue;
         uint32_t *g = p36_gpu_tensor_contents_named(L->g_tab, "submit_wait_tensor_write");
-        if (g) {
+        if (!g) hrt.failed = true;
+        else {
             if (L->n_dirty > 1024u) memcpy(g, L->tab, (size_t)hrt.max_blocks * sizeof(uint32_t));
             else for (uint32_t i = 0; i < L->n_dirty; i++) g[L->dirty[i]] = L->tab[L->dirty[i]];
         }
@@ -479,6 +492,10 @@ static void hrt_apply(p36_vulkan_runtime *rt) {
         hrt_job *nx = j->next;
         hrt_layer *L = &hrt.L[j->li];
         if (j->gen == hrt.gen && L->pend[j->blk] == hrt.gen && L->tab[j->blk] == HRT_NONE && j->blk < hrt_lo(j->li)) {
+            if (!j->read_ok) {
+                if (!hrt.failed) fprintf(stderr, "HR_KVTIER: read failed layer=%u block=%u\n", j->li, j->blk);
+                hrt.failed = true;
+            }
             uint32_t slot = HRT_NONE;
             if (L->n_used < hrt.C) slot = L->n_used++;
             else {
@@ -496,18 +513,20 @@ static void hrt_apply(p36_vulkan_runtime *rt) {
                     slot = best; hrt.n_evict++;
                 }
             }
-            if (slot != HRT_NONE) {
+            if (slot != HRT_NONE && !hrt.failed) {
                 p36_vulkan_full_attn_cache *c = hrt_cache(rt, j->li);
                 const uint64_t row = 4ull * (hrt.R + slot);
                 if (!kp[j->li]) {
                     kp[j->li] = p36_gpu_tensor_contents_named(c->k, "submit_wait_tensor_write");
                     vp[j->li] = p36_gpu_tensor_contents_named(c->v, "submit_wait_tensor_write");
                 }
-                if (kp[j->li] && vp[j->li]) {
+                if (!kp[j->li] || !vp[j->li]) hrt.failed = true;
+                else {
                     memcpy(kp[j->li] + row * c->k_row_bytes, j->page, 4u * c->k_row_bytes);
                     memcpy(vp[j->li] + row * c->v_row_bytes, j->page + 4u * c->k_row_bytes, 4u * c->v_row_bytes);
                     L->slot_blk[slot] = j->blk; L->slot_stamp[slot] = L->stamp;
                     hrt_set_tab(L, j->blk, hrt.R + slot);
+                    hrt.installed++;
                 }
             }
         }
@@ -525,8 +544,11 @@ static uint32_t hrt_wish(uint32_t li, const uint32_t *want, uint32_t rows, uint3
     /* decode never waits for the disk, so the read queue must not grow without bound: every queued read holds a
      * 4-KiB page (512K-token test: MemAvailable dipped by 200 MB in two turns whose wishes outran the disk).  Beyond
      * 2048 open reads (8 MB) new wishes are dropped; they come again with the next forward if still wanted. */
-    if (hrt.inflight >= 2048u) limit = 0;
-    else if (limit > 2048u - hrt.inflight) limit = 2048u - hrt.inflight;
+    pthread_mutex_lock(&hrt.mu);
+    const uint32_t active = hrt.inflight;
+    pthread_mutex_unlock(&hrt.mu);
+    if (active >= 2048u) limit = 0;
+    else if (limit > 2048u - active) limit = 2048u - active;
     for (uint32_t r = 0; r < rows; r++) {
         const uint32_t *w = want + (size_t)r * HRT_WROW;
         for (uint32_t i = 0; i < HRT_WCOLD; i++) {
@@ -548,6 +570,7 @@ static void hrt_reset(p36_vulkan_runtime *rt) {
     hrt_job *j = hrt.done; hrt.done = NULL;
     pthread_mutex_unlock(&hrt.mu);
     while (j) { hrt_job *nx = j->next; free(j->page); free(j); j = nx; }
+    hrt.failed = false;
     hrt.gen++; if (hrt.gen == 0) hrt.gen = 1;
     for (uint32_t li = 0; li < hrt.n_layers; li++) {
         hrt_layer *L = &hrt.L[li];
@@ -557,9 +580,9 @@ static void hrt_reset(p36_vulkan_runtime *rt) {
         memset(L->slot_stamp, 0, (size_t)hrt.C * sizeof(uint32_t));
         L->n_used = 0; L->want_rows = 0; L->stamp = 2;
         L->tab_dirty = false; L->n_dirty = 0;
-        (void)p36_gpu_tensor_write(L->g_tab, 0, L->tab, (uint64_t)hrt.max_blocks * sizeof(uint32_t));
+        if (!p36_gpu_tensor_write(L->g_tab, 0, L->tab, (uint64_t)hrt.max_blocks * sizeof(uint32_t))) hrt.failed = true;
     }
-    hrt.ring_hi = hrt.ring_lo = hrt.persist_hi = 0;
+    hrt.head_lo = hrt.ring_hi = hrt.ring_lo = hrt.persist_hi = 0;
 }
 static bool hrt_init(p36_vulkan_runtime *rt, uint32_t prefill_cap) {
     if (!hrt_on() || hrt.n_layers) return true;
@@ -571,16 +594,35 @@ static bool hrt_init(p36_vulkan_runtime *rt, uint32_t prefill_cap) {
     if (rt->mtp_enabled && n < HRT_LAYERS && !getenv("HR_KVTIER_NO_MTP")) hrt.il_of[n++] = P36_N_LAYER;
     const char *dir = getenv("HR_KVTIER_DIR");
     char path[512];
-    snprintf(path, sizeof(path), "%s/kvtier-%d.bin", dir && dir[0] ? dir : "/var/tmp/hotrod-kvtier", (int)getpid());
-    hrt.fd = open(path, O_RDWR | O_CREAT | O_TRUNC | O_DIRECT, 0600);
+    const int plen = snprintf(path, sizeof(path), "%s/kvtier-%d.bin",
+                              dir && dir[0] ? dir : "/var/tmp/hotrod-kvtier", (int)getpid());
+    if (plen < 0 || (size_t)plen >= sizeof(path)) return false;
+    hrt.fd = open(path, O_RDWR | O_CREAT | O_EXCL | O_DIRECT | O_CLOEXEC, 0600);
     if (hrt.fd < 0) { fprintf(stderr, "HR_KVTIER: cannot create %s\n", path); return false; }
-    hrt.fd_w = open(path, O_RDWR);
-    unlink(path);
-    if (hrt.fd_w < 0) return false;
+    /* Reopen the same anonymous inode without O_DIRECT for buffered writes. */
+    if (unlink(path)) { close(hrt.fd); return false; }
+    char proc[64];
+    snprintf(proc, sizeof(proc), "/proc/self/fd/%d", hrt.fd);
+    hrt.fd_w = open(proc, O_RDWR | O_CLOEXEC);
+    if (hrt.fd_w < 0) { close(hrt.fd); return false; }
     if (posix_memalign((void **)&hrt.iobuf, HRT_PAGE, (size_t)512u * HRT_PAGE)) return false;
-    hrt.want_cap = prefill_cap;
-    hrt.g_want_all = p36_gpu_tensor_alloc((uint64_t)n * prefill_cap * HRT_WROW * sizeof(uint32_t));
+    memset(hrt.iobuf, 0, (size_t)512u * HRT_PAGE);
+    const char *compact_want = getenv("HR_KVTIER_COMPACT_WANT");
+    const bool shared_prefill = compact_want && !strcmp(compact_want, "1") &&
+                                hrt.sync_pf && prefill_cap > P36_MTP_MAX_DRAFT;
+    const uint64_t row_bytes = (uint64_t)HRT_WROW * sizeof(uint32_t);
+    hrt.want_cap = shared_prefill ? P36_MTP_MAX_DRAFT : prefill_cap;
+    const uint64_t async_bytes = (uint64_t)n * hrt.want_cap * row_bytes;
+    const uint64_t prefill_bytes = shared_prefill ? prefill_cap * row_bytes : 0;
+    hrt.g_want_all = p36_gpu_tensor_alloc(async_bytes + prefill_bytes);
     if (!hrt.g_want_all) return false;
+    if (shared_prefill) {
+        hrt.g_want_prefill = p36_gpu_tensor_view(hrt.g_want_all, async_bytes, prefill_bytes);
+        if (!hrt.g_want_prefill) return false;
+        fprintf(stderr, "HR_KVTIER: compact candidate buffer %.3f MiB (was %.3f MiB)\n",
+                (double)(async_bytes + prefill_bytes) / 1048576.0,
+                (double)n * prefill_cap * row_bytes / 1048576.0);
+    }
     for (uint32_t li = 0; li < n; li++) {
         hrt_layer *L = &hrt.L[li];
         L->tab = malloc((size_t)hrt.max_blocks * sizeof(uint32_t));
@@ -588,12 +630,16 @@ static bool hrt_init(p36_vulkan_runtime *rt, uint32_t prefill_cap) {
         L->slot_blk = malloc((size_t)hrt.C * sizeof(uint32_t));
         L->slot_stamp = calloc(hrt.C, sizeof(uint32_t));
         L->g_tab = p36_gpu_tensor_alloc((uint64_t)hrt.max_blocks * sizeof(uint32_t));
-        L->g_want = p36_gpu_tensor_view(hrt.g_want_all, (uint64_t)li * prefill_cap * HRT_WROW * sizeof(uint32_t),
-                                        (uint64_t)prefill_cap * HRT_WROW * sizeof(uint32_t));
+        L->g_want = p36_gpu_tensor_view(hrt.g_want_all, (uint64_t)li * hrt.want_cap * row_bytes,
+                                        (uint64_t)hrt.want_cap * row_bytes);
         if (!L->tab || !L->pend || !L->slot_blk || !L->slot_stamp || !L->g_tab || !L->g_want) return false;
     }
     pthread_mutex_init(&hrt.mu, NULL); pthread_cond_init(&hrt.cv, NULL); pthread_cond_init(&hrt.cv_done, NULL);
-    for (int i = 0; i < HRT_THREADS; i++) pthread_create(&hrt.th[i], NULL, hrt_worker, NULL);
+    int workers = 0;
+    for (; workers < HRT_THREADS; workers++)
+        if (pthread_create(&hrt.th[workers], NULL, hrt_worker, NULL)) break;
+    if (!workers) return false;
+    if (workers < HRT_THREADS) fprintf(stderr, "HR_KVTIER: only %d IO workers\n", workers);
     hrt.threads = true;
     hrt.n_layers = n; hrt.gen = 1;
     hrt_reset(rt);
@@ -619,11 +665,16 @@ static bool hrt_persist(p36_vulkan_runtime *rt, uint32_t upto) {
                 hrt_copy_wc(pg + 4u * c->k_row_bytes, vp + row * c->v_row_bytes, 4u * c->v_row_bytes);
             }
             const off_t off = ((off_t)li * hrt.max_blocks + hrt.persist_hi) * HRT_PAGE;
-            if (pwrite(hrt.fd_w, hrt.iobuf, (size_t)n * HRT_PAGE, off) != (ssize_t)((size_t)n * HRT_PAGE)) {
+            ssize_t wrote;
+            do { wrote = pwrite(hrt.fd_w, hrt.iobuf, (size_t)n * HRT_PAGE, off); }
+            while (wrote < 0 && errno == EINTR);
+            if (wrote != (ssize_t)((size_t)n * HRT_PAGE)) {
                 fprintf(stderr, "HR_KVTIER: write failed\n"); return false;
             }
             /* start writeback now, never wait for it; a direct read of a range that is still dirty is flushed by the kernel */
-            (void)sync_file_range(hrt.fd_w, off, (off_t)n * HRT_PAGE, SYNC_FILE_RANGE_WRITE);
+            if (sync_file_range(hrt.fd_w, off, (off_t)n * HRT_PAGE, SYNC_FILE_RANGE_WRITE)) {
+                fprintf(stderr, "HR_KVTIER: writeback failed\n"); return false;
+            }
             hrt.w_since_drop += (uint64_t)n * HRT_PAGE;
         }
         hrt.persist_hi += n; hrt.n_persist += (uint64_t)n * hrt.n_layers;
@@ -635,10 +686,26 @@ static bool hrt_persist(p36_vulkan_runtime *rt, uint32_t upto) {
     hrt.ms_persist += hrt_now_ms() - t0;
     return true;
 }
+/* MTP may overwrite the oldest ring rows before the main model does.
+ * Save with 16 blocks of margin and 512 blocks of write-ahead. */
+static bool hrt_deferred_target(uint32_t ring, uint32_t hi_new, uint32_t safe,
+                                uint32_t saved, uint32_t *target) {
+    const uint32_t must = hi_new > ring - 16u ? hi_new - (ring - 16u) : 0u;
+    *target = saved;
+    if (must <= saved) return true;
+    if (must > safe) return false;
+    *target = safe - must < 512u ? safe : must + 512u;
+    return true;
+}
+
 /* once per forward, before the first full-attention layer stores its rows */
 static bool hrt_forward_begin(p36_vulkan_runtime *rt, uint32_t pos0, uint32_t n_tok) {
     const uint32_t cur = pos0 >> 2u, hi_new = (pos0 + n_tok + 3u) >> 2u;
     if (hi_new > hrt.max_blocks || n_tok > 4u * (hrt.R / 4u)) return false;
+    if (hrt.failed || cur < hrt.ring_lo || cur < hrt.head_lo) {
+        fprintf(stderr, "HR_KVTIER: invalid rewind or failed IO at %u\n", pos0);
+        return false;
+    }
     hrt.n_fwd++;
     for (uint32_t li = 0; li < hrt.n_layers; li++) hrt.L[li].stamp++;
     const double tb0 = hrt_now_ms();
@@ -647,9 +714,10 @@ static bool hrt_forward_begin(p36_vulkan_runtime *rt, uint32_t pos0, uint32_t n_
         const uint32_t *wa = NULL;
         for (uint32_t li = 0; li < hrt.n_layers; li++) {
             hrt_layer *L = &hrt.L[li];
-            if (L->want_rows && hrt.ring_lo) {
+            if (L->want_rows && hrt_lo(li)) {
                 if (!wa) wa = p36_gpu_tensor_contents_named(hrt.g_want_all, "submit_wait_tensor_read");
-                if (wa) hrt.n_async += hrt_wish(li, wa + (size_t)li * hrt.want_cap * HRT_WROW, L->want_rows, hrt_lo(li), 4096u);
+                if (!wa) return false;
+                hrt.n_async += hrt_wish(li, wa + (size_t)li * hrt.want_cap * HRT_WROW, L->want_rows, hrt_lo(li), 4096u);
             }
             L->want_rows = 0;
         }
@@ -673,13 +741,23 @@ static bool hrt_forward_begin(p36_vulkan_runtime *rt, uint32_t pos0, uint32_t n_
     /* decode: in batches of 256 blocks (a block is only overwritten R blocks later); prefill: every chunk */
     /* 8 blocks behind the forward: the MTP head refreshes the rows of the last commit after the main pass */
     const uint32_t safe = cur > 8u ? cur - 8u : 0u;
-    if (safe > hrt.persist_hi && (safe - hrt.persist_hi >= 256u || n_tok > 16u)) {
+    if (hrt.defer_writes) {
+        uint32_t upto;
+        if (!hrt_deferred_target(hrt.R, hi_new, safe, hrt.persist_hi, &upto)) return false;
+        if (upto > hrt.persist_hi && !hrt_persist(rt, upto)) return false;
+    } else if (safe > hrt.persist_hi && (safe - hrt.persist_hi >= 256u || n_tok > 16u)) {
         if (!hrt_persist(rt, safe)) return false;
     }
     hrt_apply(rt);
     if (hi_new > hrt.ring_hi) hrt.ring_hi = hi_new;
     if (hrt.ring_hi > hrt.R && hrt.ring_hi - hrt.R > hrt.ring_lo) hrt.ring_lo = hrt.ring_hi - hrt.R;   /* never moves back */
     hrt_flush_tabs();
+    /* Protect speculative head writes even at the first ring boundary.
+     * Keep the floor monotonic across rejected drafts. */
+    if (hrt.n_layers > hrt.n_main && (hrt.ring_lo || hrt_cache(rt, hrt.n_main)->cap >= hrt_rows()) &&
+        hi_new > hrt.R - 8u && hi_new - (hrt.R - 8u) > hrt.head_lo)
+        hrt.head_lo = hi_new - (hrt.R - 8u);
+    if (hrt.failed || hrt.ring_lo > hrt.persist_hi || hrt.head_lo > hrt.persist_hi) return false;
     hrt.ms_begin += hrt_now_ms() - tb0;
     if (getenv("HR_KVTIER_LOG") && (hrt.n_fwd % 64u) == 0u)
         fprintf(stderr, "HR_KVTIER fwd %llu pos %u: async pages %llu, sync pages %llu (%.1f ms + gpu wait %.1f ms), persisted %llu (%.1f ms), evicted %llu, apply %.1f ms, wish %.1f ms, begin total %.1f ms\n",
@@ -697,7 +775,10 @@ static void hrt_layer_bind(uint32_t li, uint32_t pos0, uint32_t n_tok) {
     if (hrt.det) p36_hr_tier_band = hrt.K;
     p36_hr_core_k = hrt.K;
     p36_hr_tier_tab = hrt.L[li].g_tab;
-    p36_hr_tier_want = hrt.L[li].g_want;
+    /* The synchronous callback and tier selection consume this view before
+     * another layer uses it. Async rows survive until hrt_forward_begin. */
+    p36_hr_tier_want = hrt.g_want_prefill && n_tok > hrt.want_cap
+        ? hrt.g_want_prefill : hrt.L[li].g_want;
     p36_hr_tier_ring_lo = hrt_lo(li);
     (void)pos0;
 }
@@ -718,9 +799,11 @@ static bool hrt_sync_fetch(p36_vulkan_runtime *rt, uint32_t li, uint32_t t0, uin
     if (pf_fetch < 0) { const char *e = getenv("HR_KVTIER_PF_FETCH"); pf_fetch = e ? atoi(e) : (int)(hrt.C / 4u); if (pf_fetch < 64) pf_fetch = 64; if (pf_fetch > (int)(hrt.C / 2u)) pf_fetch = (int)(hrt.C / 2u); if (hrt.det) pf_fetch = (int)(hrt.C - hrt.C / 8u); }
     if (!cnt || !list) return false;
     const double t0ms = hrt_now_ms();
-    const uint32_t *wa = p36_gpu_tensor_contents_named(hrt.g_want_all, "submit_wait_tensor_read");
+    if (!p36_hr_tier_want || ((uint64_t)t0 + n_tok) * HRT_WROW * sizeof(uint32_t) >
+        p36_gpu_tensor_bytes(p36_hr_tier_want)) return false;
+    const uint32_t *wa = p36_gpu_tensor_contents_named(p36_hr_tier_want, "submit_wait_tensor_read");
     if (!wa) return false;
-    wa += ((size_t)li * hrt.want_cap + t0) * HRT_WROW;
+    wa += (size_t)t0 * HRT_WROW;
     const double t1ms = hrt_now_ms();
     hrt.ms_gpu += t1ms - t0ms;
     hrt_layer *L = &hrt.L[li];
@@ -741,26 +824,52 @@ static bool hrt_sync_fetch(p36_vulkan_runtime *rt, uint32_t li, uint32_t t0, uin
     const uint32_t budget = (uint32_t)pf_fetch;          /* per layer and chunk */
     if (n_list > budget) {                                /* smallest count threshold that fits the budget */
         uint32_t hist[514] = {0};
-        for (uint32_t i = 0; i < n_list; i++) hist[cnt[list[i]] > 512u ? 512u : cnt[list[i]]]++;
+        for (uint32_t i = 0; i < n_list; i++) if (!hrt.refill || hrt.det || L->pend[list[i]] != hrt.gen) hist[cnt[list[i]] > 512u ? 512u : cnt[list[i]]]++;
         uint32_t acc = 0;
         for (thr = 512; thr > 1; thr--) { if (acc + hist[thr] > budget) break; acc += hist[thr]; }
         thr++;
     }
-    uint32_t q = 0;
+    /* The old cut drops the entire tied group. Spread spare reads through
+     * that group in encounter order instead of starving the final queries. */
+    uint32_t q = 0, tied = 0, extra = 0;
     for (uint32_t i = 0; i < n_list; i++) {
         const uint32_t b = list[i];
-        if (cnt[b] >= thr && q < budget && L->pend[b] != hrt.gen) { hrt_enqueue(li, b); q++; }
-        cnt[b] = 0;
+        if (L->pend[b] == hrt.gen) continue;
+        if (cnt[b] >= thr && q < budget) { hrt_enqueue(li, b); q++; }
+        else if (thr > 1u && cnt[b] == thr - 1u) tied++;
     }
-    hrt.n_sync += q;
+    const uint32_t spare = budget - q < tied ? budget - q : tied;
+    if (hrt.refill && !hrt.det && spare) {
+        uint32_t cursor = tied / 2u;
+        for (uint32_t i = 0; i < n_list && extra < spare; i++) {
+            const uint32_t b = list[i];
+            if (cnt[b] != thr - 1u || L->pend[b] == hrt.gen) continue;
+            cursor += spare;
+            if (cursor >= tied) {
+                cursor -= tied;
+                hrt_enqueue(li, b);
+                extra++;
+            }
+        }
+    }
+    for (uint32_t i = 0; i < n_list; i++) cnt[list[i]] = 0;
+    hrt.offered += spare;
+    hrt.added += extra;
+    hrt.missing += n_list;
+    hrt.n_sync += q + extra;
     pthread_mutex_lock(&hrt.mu);
     while (hrt.inflight) pthread_cond_wait(&hrt.cv_done, &hrt.mu);
     pthread_mutex_unlock(&hrt.mu);
     hrt_apply(rt);
+    if (li == 0 && getenv("HR_KVTIER_LOG") && ((hrt.n_fwd % 64u) == 0u || n_tok < 512))
+        fprintf(stderr,"HR_REFILL missing=%llu queued=%llu eligible=%llu extra=%llu installed_incl_async=%llu\n",
+            (unsigned long long)hrt.missing, (unsigned long long)hrt.n_sync, (unsigned long long)hrt.offered,
+            (unsigned long long)hrt.added, (unsigned long long)hrt.installed);
+    if (hrt.failed) return false;
     hrt.ms_sync += hrt_now_ms() - t1ms;
     return true;
 }
-static void hrt_batch_cb(uint32_t t0, uint32_t n) { (void)hrt_sync_fetch(hrt.cb_rt, hrt.cb_li, t0, n); }
+static void hrt_batch_cb(uint32_t t0, uint32_t n) { if (!hrt_sync_fetch(hrt.cb_rt, hrt.cb_li, t0, n)) hrt.failed = true; }
 #endif
 
 static bool p36_vulkan_runtime_reset(p36_vulkan_runtime *rt) {
@@ -953,9 +1062,14 @@ static p36_vulkan_runtime *p36_vulkan_runtime_create(int ctx_size,
         kv_cap=(uint32_t)ctx_size;
         fprintf(stderr,"BCQ_FIT fixed_kv=%u\n",kv_cap);
     }
+    const char *hr_no_mtp = getenv("HR_RESERVE_NO_MTP");
+    if (hr_no_mtp && (strcmp(hr_no_mtp, "1") || !fit || !getenv("HR_COMPACT_KV") ||
+                    spec_scratch || g_p36_qwen4.mtp_bcq_ready || prefill_cap != 512 ||
+                    P36_N_LAYER != 40 || P36_FULL_ATTENTION_INTERVAL != 4)) goto fail;
     if (fit) {
-        if (g_p36_shape.variant!=P36_VARIANT_QWEN4EXP || !g_p36_qwen4.mtp_bcq_ready ||
-            !enable_mtp || quality || ssd_streaming || P36_MODEL_DENSE ||
+        if (g_p36_shape.variant!=P36_VARIANT_QWEN4EXP ||
+            (!hr_no_mtp && (!g_p36_qwen4.mtp_bcq_ready || !enable_mtp)) ||
+            quality || ssd_streaming || P36_MODEL_DENSE ||
             getenv("P36_VK_SKIP_BARRIERS") || getenv("P36_QSA_DISABLE") ||
             (prefill_cap!=512 && prefill_cap!=1024) || (ctx_size>131072 && !hrt_on()) ||
             P36_N_EMBD!=2048 || P36_N_HEAD!=16 || P36_N_HEAD_KV!=2 ||
@@ -977,6 +1091,16 @@ static p36_vulkan_runtime *p36_vulkan_runtime_create(int ctx_size,
         cache_type_k!=P36_KV_CACHE_Q8_0 || cache_type_v!=P36_KV_CACHE_Q4_0 ||
         k_row_bytes!=544 || v_row_bytes!=288 || prefill_cap!=512 ||
         !(kv_cap=hr_loan_acquire(rt)))) goto fail;
+    /* R4 compact lab. A tier cache never needs more than ring + cold rows.
+     * Allocate this bound once for all eleven layers, including MTP. */
+    if (getenv("HR_COMPACT_KV")) {
+        if (strcmp(getenv("HR_COMPACT_KV"), "1") || !fit || p36_hr_banked ||
+            !fixed_env || strcmp(fixed_env, "0") || !hrt_on() ||
+            getenv("HR_KVTIER_NO_MTP") || hrt.R != 3072 || hrt.C != 1024 ||
+            k_row_bytes != 544 || v_row_bytes != 288 || kv_cap < hrt_rows()) goto fail;
+        kv_cap = hrt_rows();
+    }
+    if (hr_no_mtp) fprintf(stderr, "HR_RESERVE_NO_MTP=1 draft=1 lookup=0 spec_scratch=0\n");
     if (!p36_hr_banked) fprintf(stderr,"BCQ_RESIDENT kv_cap=%u ctx=%d (no banks)\n",kv_cap,ctx_size);
     P36_GPU_ALLOC_F32(hidden, P36_N_EMBD);
     P36_GPU_ALLOC_F32(next_hidden, P36_N_EMBD);
@@ -1139,8 +1263,15 @@ static p36_vulkan_runtime *p36_vulkan_runtime_create(int ctx_size,
             { if(fit){rt->qsa_qk=p36_gpu_tensor_view(rt->q4_seq,(uint64_t)prefill_cap*1024u*4u,(uint64_t)prefill_cap * 640u * sizeof(float)); if(!rt->qsa_qk)goto fail;}else{rt->qsa_qk      = p36_gpu_tensor_alloc((uint64_t)prefill_cap * 640u * sizeof(float));} }
             { if(fit){rt->qsa_k=p36_gpu_tensor_view(rt->q4_seq,(uint64_t)prefill_cap*1664u*4u,(uint64_t)prefill_cap * 128u * sizeof(float)); if(!rt->qsa_k)goto fail;}else{rt->qsa_k       = p36_gpu_tensor_alloc((uint64_t)prefill_cap * 128u * sizeof(float));} }
             { if(fit){rt->qsa_q=p36_gpu_tensor_view(rt->q4_seq,(uint64_t)prefill_cap*1792u*4u,(uint64_t)prefill_cap * 512u * sizeof(float)); if(!rt->qsa_q)goto fail;}else{rt->qsa_q       = p36_gpu_tensor_alloc((uint64_t)prefill_cap * 512u * sizeof(float));} }
-            /* HR_KVTIER beyond 131072: the score rows no longer fit the FIT arena slot (38912 blocks), own tensor */
-            { if(fit && ctx_size<=131072 && !getenv("HR_QSA_SCORES_OWN")){rt->qsa_scores=p36_gpu_tensor_view(rt->q4_seq,(uint64_t)prefill_cap*2304u*4u,(uint64_t)sc_rows * max_blk * sizeof(float)); if(!rt->qsa_scores)goto fail;}else{rt->qsa_scores  = p36_gpu_tensor_alloc((uint64_t)sc_rows * max_blk * sizeof(float));} }
+            /* The score kernel and its consumers share the active stride, not the
+             * maximum index capacity. FIT has 4864 floats per prefill token here. */
+            if (fit && (ctx_size <= 131072 || getenv("HR_COMPACT_KV")) && !getenv("HR_QSA_SCORES_OWN")) {
+                const uint32_t cols = max_blk < 32768u ? max_blk : 32768u;
+                rt->qsa_scores = p36_gpu_tensor_view(rt->q4_seq, (uint64_t)prefill_cap * 2304u * 4u,
+                                                     (uint64_t)sc_rows * cols * sizeof(float));
+            } else {
+                rt->qsa_scores = p36_gpu_tensor_alloc((uint64_t)sc_rows * max_blk * sizeof(float));
+            }
             { if(fit){rt->qsa_sel_blk=p36_gpu_tensor_view(rt->q4_seq,(uint64_t)prefill_cap*7168u*4u,(uint64_t)prefill_cap * 512u * sizeof(uint32_t)); if(!rt->qsa_sel_blk)goto fail;}else{rt->qsa_sel_blk = p36_gpu_tensor_alloc((uint64_t)prefill_cap * 512u * sizeof(uint32_t));} }
             if (!rt->qsa_qk || !rt->qsa_k || !rt->qsa_q || !rt->qsa_scores || !rt->qsa_sel_blk) goto fail;
             for (uint32_t il = 0; il <= P36_N_LAYER; il++) {
