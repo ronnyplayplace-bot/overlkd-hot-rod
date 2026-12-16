@@ -308,7 +308,7 @@ static void print_agent_specific(FILE *fp, const help_colors *c) {
     opt(fp, c, "--think [auto|low|medium|high]", "Thinking on. auto picks a per-turn budget (256/1024/2048) from the prompt and raises it after tool failures or recoveries; never above --thinking-budget.");
     opt(fp, c, "--think-low, --think-medium, --think-xhigh", "Select the initial dense thinking mode without changing the budget.");
     opt(fp, c, "Tab", "Cycle dense low/medium/high/xhigh or MoE off/on; keep the current thinking budget.");
-    para(fp, c, "User and system messages accept persistent <|think_on|> and <|think_off|> controls.");
+    para(fp, c, "User and system messages accept <|think_on|> and <|think_off|> as standalone words. Quote literal examples with backticks.");
     fputc('\n', fp);
 }
 

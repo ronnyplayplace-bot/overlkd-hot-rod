@@ -645,43 +645,12 @@ static bool text_has_trimmed_content(const char *s) {
     return false;
 }
 
+#include "p36_chat_controls.h"
 static char *chat_content_text(const char *s, bool controls, bool *thinking) {
-    static const char think_off[] = "<|think_off|>";
-    static const char think_on[] = "<|think_on|>";
-
     s = s ? s : "";
-    bool has_off = controls && strstr(s, think_off) != NULL;
-    bool has_on = controls && strstr(s, think_on) != NULL;
-    if (controls && thinking) {
-        if (has_off) *thinking = false;
-        else if (has_on && !g_force_nothink) *thinking = true;
-    }
-
-    buf out = {0};
-    if (!has_off && !has_on) {
-        buf_puts(&out, s);
-    } else {
-        const char *p = s;
-        while (*p) {
-            const char *p_off = has_off ? strstr(p, think_off) : NULL;
-            const char *p_on = has_on ? strstr(p, think_on) : NULL;
-            const char *hit = NULL;
-            size_t hit_len = 0;
-            if (p_off && (!p_on || p_off < p_on)) {
-                hit = p_off;
-                hit_len = sizeof(think_off) - 1;
-            } else if (p_on) {
-                hit = p_on;
-                hit_len = sizeof(think_on) - 1;
-            }
-            if (!hit) break;
-            buf_append(&out, p, (size_t)(hit - p));
-            p = hit + hit_len;
-        }
-        buf_puts(&out, p);
-    }
-
-    char *raw = buf_take(&out);
+    char *raw = xmalloc(strlen(s)+1);
+    if (controls) p36_inline_controls(s, raw, thinking, !g_force_nothink);
+    else strcpy(raw, s);
     const char *start = raw;
     const char *end = raw + strlen(raw);
     while (start < end && isspace((unsigned char)*start)) start++;
@@ -780,8 +749,7 @@ static void apply_chat_thinking_controls(const chat_msgs *msgs, bool *thinking) 
         const chat_msg *m = &msgs->v[i];
         if (!role_is_system(m->role) && strcmp(m->role, "user")) continue;
         const char *content = m->content ? m->content : "";
-        if (strstr(content, "<|think_off|>")) *thinking = false;
-        else if (strstr(content, "<|think_on|>")) *thinking = true;
+        p36_inline_controls(content, NULL, thinking, !g_force_nothink);
     }
 }
 

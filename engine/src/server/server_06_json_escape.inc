@@ -183,6 +183,45 @@ static bool qwen_tool_read_tag(const char *raw, size_t raw_len, size_t pos,
     return true;
 }
 
+/* Only complete, unambiguous Qwen XML. Delay a candidate in live SSE until
+ * the call closes, since a second occurrence may still change its meaning.
+ * NULL = existing behavior, "" = wait, otherwise a canonical JSON literal. */
+static const char *qwen_xml_boolean(const tool_schema_orders *orders, const char *fn,
+                                    const char *name, const char *raw, size_t n,
+                                    size_t params_start, size_t begin, size_t end,
+                                    bool final) {
+    if (end - begin >= 2 && raw[begin] == '\n' && raw[end - 1] == '\n') {
+        begin++;
+        end--;
+    }
+    const char *literal = end - begin == 4 && !memcmp(raw + begin, "True", 4) ? "true" :
+                          end - begin == 5 && !memcmp(raw + begin, "False", 5) ? "false" : NULL;
+    if (!literal || params_start < 2 || isspace((unsigned char)raw[params_start - 2]) ||
+        !tool_schema_param_is_boolean(orders, fn, name)) return NULL;
+    const char *pending = final ? NULL : "";
+    if (!final && !find_lit_bounded(raw + end, n - end, P36_TOOL_CALLS_END)) return pending;
+    size_t pos = raw_skip_ascii_ws(raw, n, params_start);
+    bool seen = false;
+    while (raw_full_lit(raw, n, pos, P36_PARAM_START)) {
+        const char *tag_end = memchr(raw + pos, '>', n - pos);
+        if (!tag_end) return pending;
+        const char *key = raw + pos + strlen(P36_PARAM_START);
+        size_t len = (size_t)(tag_end - key);
+        if (!len || isspace((unsigned char)key[len - 1])) return NULL;
+        if (len == strlen(name) && !memcmp(key, name, len)) {
+            if (seen) return NULL;
+            seen = true;
+        }
+        pos = (size_t)(tag_end + 1 - raw);
+        const char *close = find_lit_bounded(raw + pos, n - pos, P36_PARAM_END);
+        if (!close) return pending;
+        pos = raw_skip_ascii_ws(raw, n, (size_t)(close - raw) + strlen(P36_PARAM_END));
+    }
+    if (!seen || !raw_full_lit(raw, n, pos, P36_INVOKE_END)) return pending;
+    pos = raw_skip_ascii_ws(raw, n, pos + strlen(P36_INVOKE_END));
+    return raw_full_lit(raw, n, pos, P36_TOOL_CALLS_END) ? literal : pending;
+}
+
 static void qwen_tool_append_json_value(buf *out, const char *value, size_t len,
                                         bool force_string) {
     if (len && value[0] == '\n') {
@@ -283,6 +322,7 @@ static bool parse_generated_message_with_orders(const char *text, bool thinking,
         if (!tc.name) return false;
         pos = after;
 
+        const size_t params_start = pos;
         buf args = {0};
         buf_putc(&args, '{');
         bool wrote = false;
@@ -304,9 +344,12 @@ static bool parse_generated_message_with_orders(const char *text, bool thinking,
             if (wrote) buf_putc(&args, ',');
             json_escape(&args, name);
             buf_putc(&args, ':');
-            qwen_tool_append_json_value(&args, text + after,
-                                        (size_t)(end - (text + after)),
-                                        tool_schema_param_is_string(orders, tc.name, name));
+            const char *literal = qwen_xml_boolean(orders, tc.name, name, text, raw_len,
+                                                   params_start, after, (size_t)(end - text), true);
+            if (literal) buf_puts(&args, literal);
+            else qwen_tool_append_json_value(&args, text + after,
+                                             (size_t)(end - (text + after)),
+                                             tool_schema_param_is_string(orders, tc.name, name));
             free(name);
             wrote = true;
             pos = (size_t)(end - text) + strlen(P36_PARAM_END);

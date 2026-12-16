@@ -3921,6 +3921,15 @@ static void test_kat_template_tool_round(void) {
 }
 
 static void test_fixed_template_inline_controls(void) {
+    bool active = true;
+    const char *code = "const char *name = \"<|think_off|>\";\n```c\n <|think_off|> \n```";
+    char *literal = chat_content_text(code, true, &active);
+    TEST_ASSERT(active && !strcmp(literal, code));
+    free(literal);
+    active = false;
+    literal = chat_content_text("Use `<|think_on|>` literally.", true, &active);
+    TEST_ASSERT(!active && !strcmp(literal, "Use `<|think_on|>` literally."));
+    free(literal);
     for (int kat = 0; kat < 2; kat++) {
         chat_msgs msgs = {0};
         chat_msg system = {
@@ -4542,6 +4551,61 @@ static void test_telemetry_routes(void) {
     free(s.slots);
     pthread_mutex_destroy(&s.inference_mu);
     pthread_mutex_destroy(&s.mu);
+}
+
+static void test_telemetry_anchor(void) {
+    server s = {0};
+    server_slot slot = {0};
+    request r = {0};
+    s.telemetry = telemetry_create(1);
+    s.telemetry_enabled = true;
+    telemetry_begin_request(&s, &slot, &r, 5100, 0);
+    server_prefill_progress p = { .srv = &s, .slot = &slot, .prompt_tokens = 5100 };
+    server_progress_cb(&p, "prefill_base", 4608, 5100);
+    TEST_ASSERT(p.cached_tokens == 0);
+    p.text_request = &r;
+    server_progress_cb(&p, "prefill_base", 5101, 5101);
+    server_progress_cb(&p, "prefill_base", 5001, 5000);
+    server_progress_cb(&p, "prefill_base", -1, 5100);
+    TEST_ASSERT(!r.cached_tokens && !p.cached_tokens);
+    p.seen = true;
+    server_progress_cb(&p, "prefill_base", 4608, 5100);
+    TEST_ASSERT(p.cached_tokens == 0);
+    p.seen = false;
+    server_progress_cb(&p, "prefill_base", 4608, 5100);
+    server_progress_cb(&p, "prefill_base", 5100, 5100);
+    TEST_ASSERT(p.cached_tokens == 4608 && r.cached_tokens == 4608);
+    TEST_ASSERT(!strcmp(p.ctx, "4608..5100:492"));
+    TEST_ASSERT(s.telemetry->slots[0].n_prompt_tokens_cache == 4608);
+    telemetry_record_request(&s, &slot, &r, 5100, 2);
+    TEST_ASSERT(s.telemetry->prompt_tokens_total == 492);
+    TEST_ASSERT(s.telemetry->prompt_tokens_cached_total == 4608);
+    p.cached_tokens = r.cached_tokens = 0;
+    p.text_request = &r;
+    telemetry_begin_request(&s, &slot, &r, 5100, 0);
+    server_progress_cb(&p, "prefill_base", 5100, 5100);
+    telemetry_record_request(&s, &slot, &r, 5100, 1);
+    TEST_ASSERT(s.telemetry->prompt_tokens_total == 492);
+    TEST_ASSERT(s.telemetry->prompt_tokens_cached_total == 9708);
+    /* A stale exact match can fall back to a smaller anchor or zero. */
+    p.text_request = &r;
+    telemetry_begin_request(&s, &slot, &r, 5100, 5100);
+    server_progress_cb(&p, "prefill_base", 4096, 5100);
+    TEST_ASSERT(p.cached_tokens == 4096 && r.cached_tokens == 4096);
+    TEST_ASSERT(server_prefill_completed(&p) == 4096);
+    p.seen = true;
+    p.last_current = 4608;
+    telemetry_record_interrupted(&s, &slot, &r, server_prefill_completed(&p), now_sec());
+    TEST_ASSERT(s.telemetry->prompt_tokens_total == 492+512);
+    TEST_ASSERT(s.telemetry->prompt_tokens_cached_total == 9708+4096);
+    p.seen = false;
+    telemetry_begin_request(&s, &slot, &r, 5100, 4096);
+    p.text_request = &r;
+    server_progress_cb(&p, "prefill_base", 0, 2048);
+    server_progress_cb(&p, "prefill_base", 2048, 5100);
+    TEST_ASSERT(!p.cached_tokens && !r.cached_tokens);
+    TEST_ASSERT(s.telemetry->slots[0].n_prompt_tokens_cache == 0);
+    telemetry_free(s.telemetry);
 }
 
 static void test_telemetry_record_and_begin(void) {
@@ -5494,6 +5558,7 @@ static void p36_server_unit_tests_run(void) {
     test_telemetry_slots_json();
     test_telemetry_routes();
     test_telemetry_record_and_begin();
+    test_telemetry_anchor();
     test_telemetry_spec_stats();
     test_telemetry_flags_parse();
     test_server_streaming_options();

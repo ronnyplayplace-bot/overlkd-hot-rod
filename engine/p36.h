@@ -328,6 +328,8 @@ typedef enum {
 } p36_session_rewrite_result;
 
 int p36_session_sync(p36_session *s, const p36_tokens *prompt, char *err, size_t errlen);
+/* Shared input/output limit for image requests. Dense attention needs resident rows. */
+int p36_session_vision_ctx(const p36_session *s);
 int p36_session_sync_vision(p36_session *s, const p36_tokens *prompt,
                             const p36_vision_span *images, size_t image_count,
                             char *err, size_t errlen);

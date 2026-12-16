@@ -33,9 +33,11 @@ static bool parse_chat_request(p36_engine *e, server *s, const char *body, int d
             }
             got_messages = true;
         } else if (!strcmp(key, "tools")) {
+            bool repeated_tools = tool_schemas != NULL;
             free(tool_schemas);
             tool_schemas = NULL;
             tool_schema_orders_free(&r->tool_orders);
+            r->tool_orders.skip_xml_boolean = repeated_tools || r->kat_coder || r->inkling2;
             if (!parse_tools_value(&p, &tool_schemas, &r->tool_orders)) {
                 free(key);
                 goto bad;
@@ -472,9 +474,11 @@ static bool parse_responses_request(p36_engine *e, server *s, const char *body,
                 goto bad;
             }
         } else if (!strcmp(key, "tools")) {
+            bool repeated_tools = tool_schemas != NULL;
             free(tool_schemas);
             tool_schemas = NULL;
             tool_schema_orders_free(&r->tool_orders);
+            r->tool_orders.skip_xml_boolean = repeated_tools || r->kat_coder || r->inkling2;
             if (!parse_tools_value(&p, &tool_schemas, &r->tool_orders)) {
                 free(key);
                 goto bad;

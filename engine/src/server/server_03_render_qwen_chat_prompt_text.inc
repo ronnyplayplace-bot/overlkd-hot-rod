@@ -626,7 +626,16 @@ static void turn_hash(uint64_t *h1, uint64_t *h2, const char *p, size_t n) {
 }
 
 /* Takes ownership of a rendered prompt and returns it with every known turn as it was generated. */
-static char *turn_replay_apply(char *prompt) {
+static void turn_hash_images(uint64_t *a, uint64_t *b, const request *r) {
+    for (size_t i = 0; r && i < r->image_count; ++i) {
+        const p36_vision_embedding *v = &r->images[i].embedding;
+        turn_hash(a, b, (const char *)v->fingerprint, sizeof(v->fingerprint));
+    }
+}
+
+/* For each segment after an image, include the expanded prompt to date
+ * and the actual pixel fingerprints. Same-sized images share pad tokens. */
+static char *turn_replay_segment(char *prompt, const request *r, const char *before) {
     if (!prompt) return NULL;
     pthread_mutex_lock(&g_turn_replay_mu);
     const bool any = g_turn_replay != NULL;
@@ -634,6 +643,9 @@ static char *turn_replay_apply(char *prompt) {
     if (!any) return prompt;
     buf out = {0};
     uint64_t h1 = 0xcbf29ce484222325ull, h2 = 0;
+    const size_t prior = before ? strlen(before) : 0;
+    turn_hash_images(&h1, &h2, r);
+    if (prior) turn_hash(&h1, &h2, before, prior);
     size_t hashed = 0;
     const char *p = prompt, *open;
     while ((open = strstr(p, TURN_REPLAY_OPEN)) != NULL) {
@@ -647,7 +659,7 @@ static char *turn_replay_apply(char *prompt) {
         hashed = out.len;
         pthread_mutex_lock(&g_turn_replay_mu);
         const turn_replay *t = g_turn_replay;
-        while (t && !(t->h1 == h1 && t->h2 == h2 && t->prefix_len == out.len && t->canonical_len == n &&
+        while (t && !(t->h1 == h1 && t->h2 == h2 && t->prefix_len == prior + out.len && t->canonical_len == n &&
                       !memcmp(t->text, turn, n))) t = t->next;
         if (t) buf_append(&out, t->text + t->canonical_len, t->raw_len);
         pthread_mutex_unlock(&g_turn_replay_mu);
@@ -661,7 +673,20 @@ static char *turn_replay_apply(char *prompt) {
 
 /* prompt is the request's prompt text (already with replayed turns), rendered the same conversation plus the
  * finished turn, live the text in the KV cache.  Returns the new end of the conversation as generated, or NULL. */
-static char *turn_replay_remember(const char *prompt, const char *rendered, const char *live) {
+static char *turn_replay_apply(char *prompt) {
+    return turn_replay_segment(prompt, NULL, NULL);
+}
+
+static char *render_tokens_text(p36_engine *e, const p36_tokens *tokens, size_t *len);
+static char *turn_replay_image_text(p36_engine *e, request *r, char *text) {
+    if (!r->image_count || !strstr(text, TURN_REPLAY_OPEN)) return text;
+    char *before = render_tokens_text(e, &r->prompt, NULL);
+    char *result = turn_replay_segment(text, r, before);
+    free(before);
+    return result;
+}
+
+static char *turn_replay_remember(const request *r, const char *prompt, const char *rendered, const char *live) {
     const char *open = NULL;
     for (const char *q = prompt; (q = strstr(q, TURN_REPLAY_OPEN)) != NULL; q++) open = q;
     if (!open) return NULL;
@@ -684,6 +709,7 @@ static char *turn_replay_remember(const char *prompt, const char *rendered, cons
     if (!t) return NULL;
     t->h1 = 0xcbf29ce484222325ull;
     t->h2 = 0;
+    turn_hash_images(&t->h1, &t->h2, r);
     turn_hash(&t->h1, &t->h2, prompt, prefix);
     t->prefix_len = prefix;
     t->canonical_len = canonical_len;
@@ -797,6 +823,10 @@ static bool request_tokenize_multimodal_prompt(p36_engine *e, server *s,
         snprintf(err, errlen, "too many images; at most 16 are allowed");
         return false;
     }
+    if (getenv("HR_KVTIER") && count > 4) {
+        snprintf(err, errlen, "at most four images per tiered request");
+        return false;
+    }
     if (!e || !s || !p36_engine_has_vision(e)) {
         snprintf(err, errlen, "image input requires starting p36-server with --vision FILE");
         return false;
@@ -834,6 +864,7 @@ static bool request_tokenize_multimodal_prompt(p36_engine *e, server *s,
             break;
         }
         char *prefix = xstrndup(cursor, (size_t)(marker - cursor));
+        prefix = turn_replay_image_text(e, r, prefix);
         p36_tokenize_rendered_chat(e, prefix, &r->prompt);
         free(prefix);
         if (!p36_prompt_append_vision(e, &r->prompt, &r->images[i],
@@ -846,7 +877,9 @@ static bool request_tokenize_multimodal_prompt(p36_engine *e, server *s,
         cursor = marker + strlen(inputs[i]->marker);
     }
     if (ok) {
-        p36_tokenize_rendered_chat(e, cursor, &r->prompt);
+        char *tail = turn_replay_image_text(e, r, xstrdup(cursor));
+        p36_tokenize_rendered_chat(e, tail, &r->prompt);
+        free(tail);
         char *rendered = render_tokens_text(e, &r->prompt, NULL);
         free(r->prompt_text);
         r->prompt_text = rendered;

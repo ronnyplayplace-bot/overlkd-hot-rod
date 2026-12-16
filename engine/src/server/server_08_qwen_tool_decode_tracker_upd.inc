@@ -241,6 +241,7 @@ static bool openai_tool_start_invoke(int fd, server *s, const request *r, const 
     ts->args_open = true;
     ts->first_param = true;
     ts->parse_pos = (size_t)(tag_end - raw) + 1;
+    ts->params_start = ts->parse_pos;
     ts->state = OPENAI_TOOL_BETWEEN_PARAMS;
     return true;
 }
@@ -269,7 +270,7 @@ static bool openai_tool_start_param(int fd, const request *r, const char *id,
 
 static bool openai_tool_finish_param(int fd, const request *r, const char *id,
                                      openai_tool_stream *ts,
-                                     const char *raw, size_t value_end) {
+                                     const char *raw, size_t value_end, const char *literal) {
     const char *value = raw + ts->parse_pos;
     size_t len = value_end - ts->parse_pos;
     if (len && value[0] == '\n') {
@@ -277,7 +278,7 @@ static bool openai_tool_finish_param(int fd, const request *r, const char *id,
         len--;
     }
     if (len && value[len - 1] == '\n') len--;
-    char *plain = xstrndup(value, len);
+    char *plain = literal ? xstrdup(literal) : xstrndup(value, len);
     p36_tool_text_unescape(plain, P36_PARAM_END);
     bool force_string = tool_schema_param_is_string(&r->tool_orders, ts->fn_name, ts->param_name);
     bool json_value = !force_string && json_raw_value_is_complete(plain);
@@ -307,7 +308,7 @@ static bool openai_tool_finish_param(int fd, const request *r, const char *id,
 
 static bool openai_tool_stream_update(int fd, server *s, const request *r, const char *id,
                                       openai_tool_stream *ts,
-                                      const char *raw, size_t raw_len) {
+                                      const char *raw, size_t raw_len, bool final) {
     while (ts->active && ts->parse_pos < raw_len) {
         if (ts->state == OPENAI_TOOL_BETWEEN_CALLS) {
             while (ts->parse_pos < raw_len && isspace((unsigned char)raw[ts->parse_pos]))
@@ -399,8 +400,11 @@ static bool openai_tool_stream_update(int fd, server *s, const request *r, const
                                                raw_len - ts->parse_pos,
                                                ts->param_end);
             if (end) {
+                const char *literal = qwen_xml_boolean(&r->tool_orders, ts->fn_name, ts->param_name,
+                    raw, raw_len, ts->params_start, ts->parse_pos, (size_t)(end - raw), final);
+                if (literal && !*literal) return true;
                 if (!openai_tool_finish_param(fd, r, id, ts, raw,
-                                              (size_t)(end - raw))) return false;
+                                              (size_t)(end - raw), literal)) return false;
                 continue;
             }
             return true;
@@ -513,7 +517,7 @@ static bool openai_sse_stream_update(int fd, server *s, const request *r, const 
     }
 
     if (st->mode == OPENAI_STREAM_TOOL) {
-        if (!openai_tool_stream_update(fd, s, r, id, &st->tool, raw, raw_len)) return false;
+        if (!openai_tool_stream_update(fd, s, r, id, &st->tool, raw, raw_len, final)) return false;
         if (final && st->tool.state == OPENAI_TOOL_BETWEEN_CALLS) {
             st->tool.active = false;
             st->tool.state = OPENAI_TOOL_DONE;

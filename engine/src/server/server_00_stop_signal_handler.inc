@@ -785,6 +785,8 @@ typedef struct {
     char *name;
     char **prop;
     bool *is_string;
+    bool *is_boolean;
+    bool ambiguous;
     int len;
     int cap;
 } tool_schema_order;
@@ -793,6 +795,7 @@ typedef struct {
     tool_schema_order *v;
     int len;
     int cap;
+    bool skip_xml_boolean;
 } tool_schema_orders;
 
 typedef struct {
@@ -974,6 +977,7 @@ static void tool_schema_order_free(tool_schema_order *o) {
     for (int i = 0; i < o->len; i++) free(o->prop[i]);
     free(o->prop);
     free(o->is_string);
+    free(o->is_boolean);
     memset(o, 0, sizeof(*o));
 }
 
@@ -983,14 +987,16 @@ static void tool_schema_orders_free(tool_schema_orders *orders) {
     memset(orders, 0, sizeof(*orders));
 }
 
-static void tool_schema_order_prop_push(tool_schema_order *o, char *prop, bool is_string) {
+static void tool_schema_order_prop_push(tool_schema_order *o, char *prop, bool is_string, bool is_boolean) {
     if (o->len == o->cap) {
         o->cap = o->cap ? o->cap * 2 : 8;
         o->prop = xrealloc(o->prop, (size_t)o->cap * sizeof(o->prop[0]));
         o->is_string = xrealloc(o->is_string, (size_t)o->cap * sizeof(o->is_string[0]));
+        o->is_boolean = xrealloc(o->is_boolean, (size_t)o->cap * sizeof(o->is_boolean[0]));
     }
     o->prop[o->len] = prop;
     o->is_string[o->len] = is_string;
+    o->is_boolean[o->len] = is_boolean;
     o->len++;
 }
 
@@ -1005,6 +1011,7 @@ static int tool_schema_orders_find_index(const tool_schema_orders *orders, const
 static void tool_schema_orders_push(tool_schema_orders *orders, tool_schema_order order) {
     int idx = tool_schema_orders_find_index(orders, order.name);
     if (idx >= 0) {
+        order.ambiguous = true;
         tool_schema_order_free(&orders->v[idx]);
         orders->v[idx] = order;
         return;
@@ -1034,6 +1041,19 @@ static bool tool_schema_param_is_string(const tool_schema_orders *orders,
             return order->is_string[i];
     }
     return false;
+}
+
+static bool tool_schema_param_is_boolean(const tool_schema_orders *orders,
+                                         const char *fn_name, const char *param_name) {
+    const tool_schema_order *order = tool_schema_orders_find(orders, fn_name);
+    if (!order || orders->skip_xml_boolean || order->ambiguous || !order->is_boolean || !param_name) return false;
+    int match = -1;
+    for (int i = 0; i < order->len; i++) {
+        if (strcmp(order->prop[i], param_name)) continue;
+        if (match >= 0) return false;
+        match = i;
+    }
+    return match >= 0 && order->is_boolean[match];
 }
 
 static void request_init(request *r, req_kind kind, int max_tokens) {

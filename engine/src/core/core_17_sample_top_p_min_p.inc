@@ -1358,6 +1358,18 @@ void p36_vision_embedding_free(p36_vision_embedding *embedding) {
     memset(embedding, 0, sizeof(*embedding));
 }
 
+/* With a single row or column the RoPE shift would be zero. Subsequent
+ * Qwen4 text would use sparse keys that image rows never populated. */
+static bool p36_vision_grid_supported(const p36_engine *e, const p36_vision_embedding *image,
+                                      char *err, size_t errlen) {
+    if (e->variant == P36_VARIANT_QWEN4EXP &&
+        (image->grid_width == 1 || image->grid_height == 1)) {
+        if (err && errlen) snprintf(err, errlen, "Qwen4 requires at least a 2x2 image token grid");
+        return false;
+    }
+    return true;
+}
+
 static int p36_engine_vision_encode(p36_engine *e, p36_image *image,
                                     p36_vision_embedding *out,
                                     char *err, size_t errlen) {
@@ -1371,7 +1383,12 @@ static int p36_engine_vision_encode(p36_engine *e, p36_image *image,
         if (err && errlen) snprintf(err, errlen, "vision requires the Vulkan backend");
         return 0;
     }
-    return p36_vision_encode_image(e, image, out, err, errlen);
+    if (!p36_vision_encode_image(e, image, out, err, errlen)) return 0;
+    if (!p36_vision_grid_supported(e, out, err, errlen)) {
+        p36_vision_embedding_free(out);
+        return 0;
+    }
+    return 1;
 }
 
 int p36_engine_vision_encode_file(p36_engine *e, const char *path,

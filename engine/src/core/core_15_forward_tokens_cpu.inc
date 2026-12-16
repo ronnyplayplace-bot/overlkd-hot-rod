@@ -791,8 +791,17 @@ static bool p36_forward_full_attn_vulkan_model(p36_vulkan_runtime *rt,
                    ((il < P36_N_LAYER && cache == &rt->full[il]) ||
                     (il == P36_N_LAYER && cache == &rt->mtp_full && !getenv("HR_KVTIER_NO_MTP")));
     uint32_t hr_li = 0;
+    /* Image grids and the text following them need shifted RoPE. The tier's
+     * fused store assumes scalar positions. While every row is resident its
+     * physical address is still the absolute position: use the existing
+     * unfused dense path, never a modulo write or a sparse image index. */
+    if (hr_tier && (positions || rope_pos0 != pos0)) {
+        if (pos0 > 4u * hrt.R || n_tok > 4u * hrt.R - pos0 ||
+            pos0 > cache->cap || n_tok > cache->cap - pos0) return false;
+        hr_tier = false;
+    }
     if (hr_tier) {
-        if (positions || rope_pos0 != pos0 || quality ||
+        if (quality ||
             cache->type_k != P36_KV_CACHE_Q8_0 || cache->type_v != P36_KV_CACHE_Q4_0) {
             fprintf(stderr, "HR_KVTIER: unsupported forward (needs the plain q8/q4 text path)\n");
             return false;

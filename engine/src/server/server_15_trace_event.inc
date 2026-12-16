@@ -64,6 +64,7 @@ typedef struct {
     req_kind kind;
     int prompt_tokens;
     int cached_tokens;
+    request *text_request;
     char ctx[48];
     bool has_tools;
     double t0;
@@ -71,6 +72,14 @@ typedef struct {
     int last_current;
     bool seen;
 } server_prefill_progress;
+
+/* An interrupted sync has processed only the completed chunks. Later
+ * streaming failures occur after sync and still count the whole prompt. */
+static int server_prefill_completed(const server_prefill_progress *p) {
+    int n = p->seen ? p->last_current : p->cached_tokens;
+    if (n < p->cached_tokens) n = p->cached_tokens;
+    return n > p->prompt_tokens ? p->prompt_tokens : n;
+}
 
 static void request_ctx_span(char *buf, size_t len, int cached, int prompt) {
     int suffix = prompt - cached;
@@ -327,6 +336,12 @@ static int server_session_sync_multimodal(server *s, server_slot *slot,
                                           const p36_vision_span *images, size_t count,
                                           char *err, size_t errlen) {
     if (!count) return server_session_sync(s, slot, prompt, err, errlen);
+    /* Canonical tool/think suffixes can grow after the reply was sent.
+     * Refuse the entire checkpoint before syncing even its first chunk. */
+    if (prompt->len > p36_session_vision_ctx(slot->session)) {
+        if (err && errlen) snprintf(err, errlen, "vision checkpoint exceeds resident context");
+        return 1;
+    }
     pthread_mutex_lock(&s->inference_mu);
     int live = p36_session_pos(slot->session);
     int common = p36_session_common_prefix(slot->session, prompt);
@@ -526,7 +541,27 @@ static void *decode_worker_main(void *arg) {
 
 static void server_progress_cb(void *ud, const char *event, int current, int total) {
     server_prefill_progress *p = ud;
-    if (!p || !event || strcmp(event, "prefill_chunk")) return;
+    if (!p || !event) return;
+    if (!strcmp(event, "prefill_base")) {
+        /* Credit only reuse from before this request. A later sync can
+         * reuse work already performed for a system prefix or checkpoint. */
+        if (!p->text_request || p->seen || current < 0 ||
+            current > total || total > p->prompt_tokens) return;
+        request *r = p->text_request;
+        p->text_request = NULL;
+        if (p->cached_tokens == current) return;
+        p->cached_tokens = current;
+        r->cached_tokens = current;
+        request_ctx_span(p->ctx, sizeof(p->ctx), current, p->prompt_tokens);
+        server_telemetry *t = p->srv ? p->srv->telemetry : NULL;
+        if (t && p->slot && p->slot->id >= 0 && p->slot->id < t->slot_count) {
+            pthread_mutex_lock(&t->mu);
+            t->slots[p->slot->id].n_prompt_tokens_cache = current;
+            pthread_mutex_unlock(&t->mu);
+        }
+        return;
+    }
+    if (strcmp(event, "prefill_chunk")) return;
 
     double now = now_sec();
     double elapsed = now - p->t0;
@@ -793,9 +828,9 @@ static char *render_template_tool_turn(const request *r, const char *content,
 /* Remember a finished turn (with or without tool calls) as it was generated.  rendered is the conversation
  * including that turn as the renderer writes it. */
 static char *remember_generated_turn(const request *r, const char *rendered, const char *live_text) {
-    if (!r->prompt_text || !rendered || !live_text || r->inkling2 || r->kat_coder || r->image_count) return NULL;
-    char *known = turn_replay_apply(xstrdup(rendered));
-    char *exact = turn_replay_remember(r->prompt_text, known, live_text);
+    if (!r->prompt_text || !rendered || !live_text || r->inkling2 || r->kat_coder) return NULL;
+    char *known = r->image_count ? xstrdup(rendered) : turn_replay_apply(xstrdup(rendered));
+    char *exact = turn_replay_remember(r, r->prompt_text, known, live_text);
     free(known);
     return exact;
 }
@@ -803,7 +838,7 @@ static char *remember_generated_turn(const request *r, const char *rendered, con
 /* The same for an answer without tool calls: the next user message continues behind it. */
 static void remember_final_turn(server *s, server_slot *slot, const request *r,
                                 const char *content, const char *reasoning) {
-    if (!r->prompt_text || r->inkling2 || r->kat_coder || r->image_count) return;
+    if (!r->prompt_text || r->inkling2 || r->kat_coder) return;
     char *rendered = render_template_tool_turn(r, content, reasoning, NULL);
     if (!rendered) {
         char *suffix = build_tool_checkpoint_suffix(r, content, reasoning, NULL);

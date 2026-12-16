@@ -1377,9 +1377,9 @@ CPU_CORE_OBJS := p36_cpu.o p36_image.o
 # Fragment lists. These are prerequisites so that editing a fragment rebuilds the
 # translation unit that #includes it; without them an incremental build silently
 # links a stale object.
-CORE_INCS := $(wildcard src/core/*.inc)
-SERVER_INCS := $(wildcard src/server/*.inc)
-AGENT_INCS := $(wildcard src/agent/*.inc)
+CORE_INCS := p36_chat_controls.h $(wildcard src/core/*.inc)
+SERVER_INCS := p36_chat_controls.h $(wildcard src/server/*.inc)
+AGENT_INCS := p36_chat_controls.h $(wildcard src/agent/*.inc)
 VK_INCS := $(wildcard src/vulkan/*.inc)
 
 .PHONY: test-state-machine test-quality test-cli all help cpu gpu vulkan vulkan-generic vulkan-bc250 p36-quality-score test test-qwen27b-vulkan-parity test-qwen27b-llama-parity test-quick test-all test-unit test-vulkan test-streaming test-mtp test-model test-session-batch test-server-live test-server-batching test-release release-build-check benchmark-gate benchmark-session-batch benchmark-qwen27b benchmark-qwen27b-gate benchmark-qwen27b-vulkan benchmark-qwen27b-llama test-reference test-reference-local test-vectors-local reference-openrouter test-llama test-llama-long test-llama-batch test-llama-all clean

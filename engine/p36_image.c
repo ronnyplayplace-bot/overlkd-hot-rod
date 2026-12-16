@@ -7,6 +7,9 @@
 #include <stdlib.h>
 #include <string.h>
 
+/* Bound the decoder before its first pixel allocation on the shared-memory board. */
+#define PNG_MAX_PIXELS (4u * 1024u * 1024u)
+#define JPEG_MAX_PIXELS PNG_MAX_PIXELS
 #define JPEG_IMPLEMENTATION
 #define PNG_IMPLEMENTATION
 #include "third_party/iris/jpeg.h"

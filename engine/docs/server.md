@@ -146,8 +146,10 @@ Both Qwen3.6 and Qwen3.8 accept the fixed-template controls:
 `preserve_thinking` defaults to `true`, retaining earlier assistant reasoning
 verbatim so later prompts remain a prefix-cache match. Set it to `false` to
 strip reasoning before the latest user query. System and user messages may also
-contain `<|think_on|>` or `<|think_off|>`; P36 removes the control marker before
-rendering and applies it to subsequent turns.
+contain `<|think_on|>` or `<|think_off|>` as separate words delimited by whitespace
+or a message boundary. P36 removes the control marker before rendering and
+applies it to subsequent turns. Use backticks around a literal example.
+Quoted strings and Markdown code spans keep these markers as data.
 
 With `--chat-template FILE`, any other `chat_template_kwargs` key is passed to
 the template as a global, e.g. `{"verification": true}` for a template that

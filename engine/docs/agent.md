@@ -49,7 +49,8 @@ starting mode without changing the budget. At an empty idle agent prompt,
 Tab cycles `low → medium → high → xhigh` for Qwen3.8 and `off ↔ on` for
 Qwen3.6. Tab leaves the closure budget unchanged; the footer shows both.
 
-Agent user and system messages accept `<|think_on|>` and `<|think_off|>`.
+Agent user and system messages accept `<|think_on|>` and `<|think_off|>`
+as whitespace-delimited words. Use backticks to show a literal marker.
 The marker is removed before rendering and remains in effect for later turns.
 Historical thinking stays in the append-only transcript until compaction.
 

@@ -5,7 +5,7 @@
  *   - 6 wave32 compute pipelines (bcq_wht32, bcq_dense_{nf4b,q6r,q8r},
  *     bcq_moe_gate_up, bcq_moe_down)
  *   - Dedicated planned DEVICE_LOCAL bump arena (packs ~12 GiB of weights
- *     into <= 8 amdgpu BOs with zero wasted padding)
+ *     into exactly sized amdgpu BOs)
  *   - Global codebooks (cb_gu, cb_dn), packed 1-bit WHT-32 sign masks,
  *     dense tensor registry, and per-layer MoE (blob + expert_table) registry
  *   - Lazily grown GPU-only activation scratch (x16, mid, mid16)
@@ -13,7 +13,14 @@
 
 #define P36_VK_BCQ_MAX_DENSE  1024u
 #define P36_VK_BCQ_MAX_LAYERS 64u
-#define P36_VK_BCQ_ARENA_CAP  (2ull << 30) /* 2 GiB max block */
+/* Placement on split UMA depends on individual allocation sizes. Never split
+ * a tensor across buffers. Keep the 2 GiB baseline unless explicitly tuned. */
+static uint64_t p36_bcq_arena_cap(void) {
+    const char *s = getenv("HR_BCQ_BLOCK_MIB");
+    if (s && !strcmp(s, "512")) return 512ull << 20;
+    if (s && !strcmp(s, "1024")) return 1024ull << 20;
+    return 2ull << 30;
+}
 
 typedef struct {
     p36_gpu_tensor *buf;
@@ -973,16 +980,19 @@ int p36_gpu_bcq_arena_plan(const uint64_t *sizes, uint32_t count) {
     }
     uint32_t nb = 0;
     uint64_t used = 0;
+    const uint64_t cap = p36_bcq_arena_cap();
     for (uint32_t i = 0; i < count; i++) {
         uint64_t need = p36_round_up_u64(sizes[i] ? sizes[i] : 4u, 256u);
-        if (used && (need > P36_VK_BCQ_ARENA_CAP || used > P36_VK_BCQ_ARENA_CAP - need)) {
+        if (used && (need > cap || used > cap - need)) {
             blocks[nb++] = used;
             used = 0;
         }
-        if (need > P36_VK_BCQ_ARENA_CAP) blocks[nb++] = need;
+        if (need > cap) blocks[nb++] = need;
         else used += need;
     }
     if (used) blocks[nb++] = used;
+    fprintf(stderr, "BCQ planned weight arena: %u blocks, cap %llu MiB\n",
+            nb, (unsigned long long)(cap >> 20));
     p36_vk_bcq.plan_sizes = blocks;
     p36_vk_bcq.plan_count = nb;
     p36_vk_bcq.plan_next = 0;

@@ -1570,6 +1570,11 @@ static const uint32_t hr_arena[40]={1776074752,0,0,0,0,0,1713324032,0,0,0,0,0,20
         plan[n_plan++] = 512u; /* cb_gu */
         plan[n_plan++] = 512u; /* cb_dn */
         plan[n_plan++] = total_sign_words ? (uint64_t)total_sign_words * 4u : 4u;
+        /* The manifest order is NOT the upload order. Never cut a block
+         * inside a layer on the strength of the manifest order: the next
+         * upload may no longer fit. HC head + PLE precede all layers. */
+        uint64_t groups[P36_N_LAYER + 2u];
+        memset(groups, 0, sizeof(groups));
         for (uint32_t i = 0; i < mf.n_tensors; i++) {
             const bcq_tmeta *tm = &mf.tensors[i];
             if (strcmp(tm->codec, "bf16_u16") == 0) continue;
@@ -1582,9 +1587,15 @@ static const uint32_t hr_arena[40]={1776074752,0,0,0,0,0,1713324032,0,0,0,0,0,20
             uint64_t sz = tm->nbytes;
             if (strstr(tm->name, ".input_mix_weight_down.weight") && strncmp(tm->name, "layers.", 7) == 0)
                 sz += 33280u; /* +4 rows q8r inject */
-            plan[n_plan++] = sz;
+            unsigned group = 0, index;
+            if (!strcmp(tm->name, "lm_head.weight")) group = P36_N_LAYER + 1u;
+            else if (!strstr(tm->name, ".ple.") && sscanf(tm->name, "layers.%u", &index) == 1
+                     && index < P36_N_LAYER) group = index + 1u;
+            groups[group] += (sz + 255ull) & ~255ull;
             total_gpu_bytes += sz;
         }
+        for (unsigned i = 0; i < P36_N_LAYER + 2u; ++i)
+            if (groups[i]) plan[n_plan++] = groups[i];
         if (mf.has_fh) {
             plan[n_plan++] = (uint64_t)mf.fh_n_clusters * P36_N_EMBD * sizeof(uint16_t);
             plan[n_plan++] = (uint64_t)P36_N_VOCAB * sizeof(uint32_t);
@@ -1598,12 +1609,14 @@ static const uint32_t hr_arena[40]={1776074752,0,0,0,0,0,1713324032,0,0,0,0,0,20
             total_gpu_bytes += hr_bytes + 8192u;
         }
         if (has_mtp_file) {
+            uint64_t mtp_group = 0;
             for (uint32_t i = 0; i < mtp_st.n_entries; i++) {
                 const bcq_st_entry *se = &mtp_st.entries[i];
                 if (strstr(se->name, "norm") && !strstr(se->name, "down") && !strstr(se->name, "up")) continue;
                 uint64_t sz = se->off_end - se->off_start;
-                if (sz > 0) plan[n_plan++] = sz;
+                mtp_group += (sz + 255ull) & ~255ull;
             }
+            if (mtp_group) plan[n_plan++] = mtp_group;
         }
         if (!p36_gpu_bcq_arena_plan(plan, n_plan)) {
             free(plan); free(sign_tab); free(sign_words);

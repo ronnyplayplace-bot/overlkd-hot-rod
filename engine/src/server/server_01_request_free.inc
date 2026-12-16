@@ -544,40 +544,46 @@ static void append_raw_json_line(buf *b, const char *json) {
     buf_puts(b, json);
 }
 
-static char *openai_function_schema_from_tool(const char *raw) {
+static char *openai_function_schema_from_tool(const char *raw, bool *simple) {
     const char *p = raw;
     json_ws(&p);
     if (*p != '{') return NULL;
     p++;
     json_ws(&p);
+    char *value = NULL;
+    bool typed = false, clean = true;
     while (*p && *p != '}') {
         char *key = NULL;
-        char *value = NULL;
-        if (!json_string(&p, &key)) return NULL;
+        if (!json_string(&p, &key)) return value;
         json_ws(&p);
         if (*p != ':') {
             free(key);
-            return NULL;
-        }
-        p++;
-        if (!strcmp(key, "function")) {
-            free(key);
-            if (!json_raw_value(&p, &value)) return NULL;
             return value;
         }
-        free(key);
-        if (!json_skip_value(&p)) return NULL;
+        p++;
+        json_ws(&p);
+        if (!strcmp(key, "function") && !value) {
+            free(key);
+            if (!json_raw_value(&p, &value)) return NULL;
+        } else {
+            if (!strcmp(key, "type") && !typed && !strncmp(p, "\"function\"", 10)) typed = true;
+            else clean = false;
+            free(key);
+            if (!json_skip_value(&p)) return value;
+        }
         json_ws(&p);
         if (*p == ',') p++;
         json_ws(&p);
     }
-    return NULL;
+    *simple = typed && clean && value && !strstr(raw, "\\u0000");
+    return value;
 }
 
-/* Parse one property schema object, advancing *p past it, and report whether
- * it explicitly declares "type": "string". */
-static bool parse_schema_prop_is_string(const char **p, bool *is_string) {
-    *is_string = false;
+/* Preserve existing string handling. Only a single literal boolean type
+ * plus optional descriptive metadata qualifies for Python XML spelling. */
+static bool parse_schema_prop_type(const char **p, bool *is_string, bool *is_boolean) {
+    *is_string = *is_boolean = false;
+    bool simple = true, seen_type = false;
     json_ws(p);
     if (**p != '{') return json_skip_value(p);
     (*p)++;
@@ -599,10 +605,13 @@ static bool parse_schema_prop_is_string(const char **p, bool *is_string) {
                 return false;
             }
             if (!strcmp(t, "string")) *is_string = true;
+            if (seen_type) simple = false;
+            seen_type = true;
+            *is_boolean = !strcmp(t, "boolean");
             free(t);
-        } else if (!json_skip_value(p)) {
-            free(key);
-            return false;
+        } else {
+            if ((strcmp(key, "description") && strcmp(key, "title")) || **p != '"') simple = false;
+            if (!json_skip_value(p)) { free(key); return false; }
         }
         free(key);
         json_ws(p);
@@ -611,11 +620,13 @@ static bool parse_schema_prop_is_string(const char **p, bool *is_string) {
     }
     if (**p != '}') return false;
     (*p)++;
+    *is_boolean = *is_boolean && simple;
     return true;
 }
 
 static bool parse_schema_properties(const char *json, tool_schema_order *order) {
     const char *p = json;
+    bool object = false, properties = false;
     json_ws(&p);
     if (*p != '{') return false;
     p++;
@@ -630,6 +641,8 @@ static bool parse_schema_properties(const char *json, tool_schema_order *order) 
         }
         p++;
         if (!strcmp(key, "properties")) {
+            if (properties) order->ambiguous = true;
+            properties = true;
             free(key);
             json_ws(&p);
             if (*p != '{') return false;
@@ -644,12 +657,12 @@ static bool parse_schema_properties(const char *json, tool_schema_order *order) 
                     return false;
                 }
                 p++;
-                bool is_string = false;
-                if (!parse_schema_prop_is_string(&p, &is_string)) {
+                bool is_string = false, is_boolean = false;
+                if (!parse_schema_prop_type(&p, &is_string, &is_boolean)) {
                     free(prop);
                     return false;
                 }
-                tool_schema_order_prop_push(order, prop, is_string);
+                tool_schema_order_prop_push(order, prop, is_string, is_boolean);
                 json_ws(&p);
                 if (*p == ',') p++;
                 json_ws(&p);
@@ -657,6 +670,11 @@ static bool parse_schema_properties(const char *json, tool_schema_order *order) 
             if (*p != '}') return false;
             p++;
         } else {
+            json_ws(&p);
+            if (!strcmp(key, "type") && !object && !strncmp(p, "\"object\"", 8)) object = true;
+            else if (strcmp(key, "required") && strcmp(key, "description") && strcmp(key, "title") &&
+                     (strcmp(key, "additionalProperties") || (*p != 't' && *p != 'f')))
+                order->ambiguous = true;
             free(key);
             if (!json_skip_value(&p)) return false;
         }
@@ -664,6 +682,7 @@ static bool parse_schema_properties(const char *json, tool_schema_order *order) 
         if (*p == ',') p++;
         json_ws(&p);
     }
+    if (!object) order->ambiguous = true;
     return *p == '}';
 }
 
@@ -674,6 +693,8 @@ static void tool_schema_orders_add_json(tool_schema_orders *orders, const char *
     if (*p != '{') return;
     p++;
     tool_schema_order order = {0};
+    bool saw_schema = false;
+    order.ambiguous = strstr(json, "\\u0000") != NULL;
     json_ws(&p);
     while (*p && *p != '}') {
         char *key = NULL;
@@ -685,6 +706,7 @@ static void tool_schema_orders_add_json(tool_schema_orders *orders, const char *
         }
         p++;
         if (!strcmp(key, "name")) {
+            if (order.name) order.ambiguous = true;
             if (!json_string_replace(&p, &order.name)) {
                 free(key);
                 goto done;
@@ -695,7 +717,9 @@ static void tool_schema_orders_add_json(tool_schema_orders *orders, const char *
                 free(key);
                 goto done;
             }
-            parse_schema_properties(schema, &order);
+            if (saw_schema || strcmp(key, "parameters")) order.ambiguous = true;
+            saw_schema = true;
+            if (!parse_schema_properties(schema, &order)) order.ambiguous = true;
             free(schema);
         } else if (!json_skip_value(&p)) {
             free(key);
@@ -707,6 +731,7 @@ static void tool_schema_orders_add_json(tool_schema_orders *orders, const char *
         json_ws(&p);
     }
     if (order.name && order.len > 0) {
+        if (*p != '}' || !json_raw_value_is_complete(json)) order.ambiguous = true;
         tool_schema_orders_push(orders, order);
         memset(&order, 0, sizeof(order));
     }
@@ -816,7 +841,9 @@ static bool parse_tools_value(const char **p, char **out, tool_schema_orders *or
     while (**p && **p != ']') {
         char *raw = NULL;
         if (!json_raw_value(p, &raw)) goto bad;
-        char *function = openai_function_schema_from_tool(raw);
+        bool plain_function = false;
+        char *function = openai_function_schema_from_tool(raw, &plain_function);
+        if (orders && !plain_function) orders->skip_xml_boolean = true;
         const char *schema = function ? function : raw;
         char *minified = json_minify(schema);
         char *name = tool_schema_extract_name(minified ? minified : schema);
@@ -845,6 +872,8 @@ static bool parse_tools_value(const char **p, char **out, tool_schema_orders *or
     }
 
     for (int i = 0; i < entry_count; i++) {
+        if (orders && i + 1 < entry_count && !strcmp(entries[i].name, entries[i+1].name))
+            orders->skip_xml_boolean = true;
         append_raw_json_line(&schemas, entries[i].schema);
         free(entries[i].name);
         free(entries[i].schema);

@@ -559,42 +559,18 @@ void p36_tokenize_rendered_chat(p36_engine *e, const char *text, p36_tokens *out
     tokenize_rendered_chat_vocab(&e->vocab, text, out);
 }
 
+#include "p36_chat_controls.h"
 void p36_chat_apply_thinking_control(const char *content, bool *thinking) {
-    if (!content || !thinking) return;
-    if (strstr(content, "<|think_off|>")) *thinking = false;
-    else if (strstr(content, "<|think_on|>")) *thinking = true;
+    if (content && thinking) p36_inline_controls(content, NULL, thinking, true);
 }
 
 static char *p36_chat_content_text(const char *text, bool controls) {
-    static const char think_off[] = "<|think_off|>";
-    static const char think_on[] = "<|think_on|>";
-    const char *remove = NULL;
-    size_t remove_len = 0;
-    const char *start = text ? text : "";
-    const char *end = start + strlen(start);
-
-    if (controls && strstr(start, think_off)) {
-        remove = think_off;
-        remove_len = sizeof(think_off) - 1;
-    } else if (controls && strstr(start, think_on)) {
-        remove = think_on;
-        remove_len = sizeof(think_on) - 1;
-    }
-
-    char *plain = xmalloc((size_t)(end - start) + 1);
-    size_t used = 0;
-    while (remove) {
-        const char *p = strstr(start, remove);
-        if (!p) break;
-        size_t n = (size_t)(p - start);
-        memcpy(plain + used, start, n);
-        used += n;
-        start = p + remove_len;
-    }
-    size_t tail = (size_t)(end - start);
-    memcpy(plain + used, start, tail + 1);
-    start = plain;
-    end = plain + used + tail;
+    text = text ? text : "";
+    char *plain = xmalloc(strlen(text)+1);
+    if (controls) p36_inline_controls(text, plain, NULL, true);
+    else strcpy(plain, text);
+    const char *start = plain;
+    const char *end = plain + strlen(plain);
     while (start < end && isspace((unsigned char)*start)) start++;
     while (end > start && isspace((unsigned char)end[-1])) end--;
     char *trimmed = xmalloc((size_t)(end - start) + 1);

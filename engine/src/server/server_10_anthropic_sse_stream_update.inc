@@ -513,7 +513,7 @@ static bool server_encode_image(server *s, const server_image_input *input,
     }
     server_image_cache_put(&s->image_cache, input, out,
                             (uint32_t)p36_engine_embd_dim(s->engine),
-                            SERVER_IMAGE_CACHE_BYTES);
+                            getenv("HR_KVTIER") ? (40u << 20) : SERVER_IMAGE_CACHE_BYTES);
     server_log(P36_LOG_KVCACHE, "p36-server: vision embedding encoded; cache=%zu bytes",
                s->image_cache.bytes);
     return true;

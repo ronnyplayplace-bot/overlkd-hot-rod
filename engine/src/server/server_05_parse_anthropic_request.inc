@@ -46,6 +46,7 @@ static bool parse_anthropic_request(p36_engine *e, server *s, const char *body, 
             free(tool_schemas);
             tool_schemas = NULL;
             tool_schema_orders_free(&r->tool_orders);
+            r->tool_orders.skip_xml_boolean = true; /* Anthropic input_schema stays unchanged. */
             if (!parse_tools_value(&p, &tool_schemas, &r->tool_orders)) {
                 free(key);
                 goto bad;

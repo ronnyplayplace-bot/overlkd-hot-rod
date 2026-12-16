@@ -66,12 +66,14 @@ static void generate_job(server *s, server_slot *slot, job *j) {
 #endif
     bool continued_vision = request_continue_vision(s, slot, &j->req);
     slot_pending_clear(slot);
-    if (continued_vision && request_exceeds_context(&j->req, p36_session_ctx(slot->session))) {
+    const bool multimodal = j->req.image_count != 0;
+    const int request_ctx = multimodal ? p36_session_vision_ctx(slot->session)
+                                       : p36_session_ctx(slot->session);
+    if ((continued_vision || multimodal) && request_exceeds_context(&j->req, request_ctx)) {
         http_error_context_length_exceeded(j->fd, &j->req, j->req.prompt.len,
-                                           p36_session_ctx(slot->session));
+                                           request_ctx);
         return;
     }
-    const bool multimodal = j->req.image_count != 0;
     if ((multimodal || p36_session_has_vision_state(slot->session)) &&
         !p36_session_vision_prefix_matches(slot->session, j->req.images, j->req.image_count)) {
         pthread_mutex_lock(&s->inference_mu);
@@ -141,6 +143,13 @@ static void generate_job(server *s, server_slot *slot, job *j) {
         }
     }
     const int prompt_tokens = prompt_for_sync->len;
+    /* Byte-prefix reuse can restore hidden thinking or a longer tokenization.
+     * Check the actual length before reserving KV and keep one generation slot. */
+    if (multimodal && prompt_tokens >= request_ctx) {
+        http_error_context_length_exceeded(j->fd, &j->req, prompt_tokens, request_ctx);
+        p36_tokens_free(&effective_prompt);
+        return;
+    }
     j->req.cached_tokens = cached;
     telemetry_begin_request(s, slot, &j->req, prompt_tokens, cached);
     const double t0 = now_sec();
@@ -155,6 +164,7 @@ static void generate_job(server *s, server_slot *slot, job *j) {
         .kind = j->req.kind,
         .prompt_tokens = prompt_tokens,
         .cached_tokens = cached,
+        .text_request = !multimodal && !j->req.cache_prompt_off ? &j->req : NULL,
         .has_tools = j->req.has_tools,
         .t0 = t0,
     };
@@ -188,7 +198,7 @@ static void generate_job(server *s, server_slot *slot, job *j) {
     p36_session_set_cancel(slot->session, NULL, NULL);
             trace_event(s, trace_id, "prefill failed: %s", err);
             http_error(j->fd, 500, err);
-            telemetry_record_interrupted(s, slot, &j->req, prompt_tokens, t0);
+            telemetry_record_interrupted(s, slot, &j->req, server_prefill_completed(&progress), t0);
             return;
         }
         if (server_kv_store_live_prefix(s, slot, prompt_for_sync, sys_len, "system"))
@@ -224,7 +234,7 @@ static void generate_job(server *s, server_slot *slot, job *j) {
     p36_session_set_cancel(slot->session, NULL, NULL);
             trace_event(s, trace_id, "prefill failed: %s", err);
             http_error(j->fd, 500, err);
-            telemetry_record_interrupted(s, slot, &j->req, prompt_tokens, t0);
+            telemetry_record_interrupted(s, slot, &j->req, server_prefill_completed(&progress), t0);
             return;
         }
         if (server_kv_store_live_prefix(s, slot, prompt_for_sync, cold_store_len, "cold")) {
@@ -240,11 +250,15 @@ static void generate_job(server *s, server_slot *slot, job *j) {
     p36_session_set_cancel(slot->session, NULL, NULL);
         trace_event(s, trace_id, "prefill failed: %s", err);
         http_error(j->fd, 500, err);
-        telemetry_record_interrupted(s, slot, &j->req, prompt_tokens, t0);
+        telemetry_record_interrupted(s, slot, &j->req, server_prefill_completed(&progress), t0);
         return;
     }
     p36_session_set_progress(slot->session, NULL, NULL);
     p36_session_set_cancel(slot->session, NULL, NULL);
+    if (progress.cached_tokens != cached) {
+        snprintf(ctx_span, sizeof(ctx_span), "%s", progress.ctx);
+        trace_event(s, trace_id, "prefill base: cached_tokens=%d", progress.cached_tokens);
+    }
     server_log(P36_LOG_PREFILL,
                "p36-server: %s ctx=%s%s%s prompt done %.3fs",
                j->req.kind == REQ_CHAT ? "chat" : "completion",
@@ -301,7 +315,7 @@ static void generate_job(server *s, server_slot *slot, job *j) {
     const char *finish = "length";
     int completion = 0;
     int max_tokens = j->req.max_tokens;
-    int room = p36_session_ctx(slot->session) - p36_session_pos(slot->session);
+    int room = request_ctx - p36_session_pos(slot->session);
     bool saw_tool_start = false;
     bool saw_tool_end = false;
     bool saw_orphan_tool_end = false;
@@ -326,6 +340,18 @@ static void generate_job(server *s, server_slot *slot, job *j) {
     int thinking_tokens = 0;
     int effective_thinking_budget = j->req.thinking_budget;
     bool effective_thinking_budget_hard = j->req.thinking_budget_hard;
+    /* A tool follow-up can have less room than the requested budget.
+     * Keep an answer reserve even if the client did not know the exact token count. */
+    if (effective_thinking_budget > 0 && max_tokens > 1) {
+        int reserve = max_tokens / 3;
+        if (reserve > 1024) reserve = 1024;
+        if (!reserve) reserve = 1;
+        if (effective_thinking_budget > max_tokens - reserve) {
+            effective_thinking_budget = max_tokens - reserve;
+            effective_thinking_budget_hard = true;
+            trace_event(s, trace_id, "context clamped thinking_budget=%d", effective_thinking_budget);
+        }
+    }
     if (effective_thinking_budget == 0 && j->req.kind == REQ_CHAT &&
         p36_think_mode_enabled(j->req.think_mode)) {
         effective_thinking_budget = server_default_thinking_budget(max_tokens);

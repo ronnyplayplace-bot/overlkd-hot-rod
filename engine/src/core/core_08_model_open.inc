@@ -987,7 +987,7 @@ static int p36_vision_encode_image(p36_engine *e, const p36_image *image,
     float *x = NULL, *norm = NULL, *qkv = NULL, *work = NULL, *wide = NULL;
     int ok = 0;
     if (!e->vision_ready || !p36_image_preprocess_qwen3vl(
-            &patches, image, 4096u, err, errlen)) return 0;
+            &patches, image, getenv("HR_KVTIER") ? 896u : 4096u, err, errlen)) return 0;
     uint32_t rows = patches.patch_count;
     uint32_t merged = rows / 4u;
     uint64_t base_values = (uint64_t)rows * 1152u;
@@ -1008,7 +1008,10 @@ static int p36_vision_encode_image(p36_engine *e, const p36_image *image,
      * round trip before the final embedding. Falls through to the staged
      * host path below when the resident or activation allocations do not
      * fit, so a tight-memory launch keeps working, just slower. */
-    if (e->backend == P36_BACKEND_VULKAN && p36_vision_ensure_resident_gpu(e)) {
+    /* With tiered BCQ the extra resident F16 projector would consume the
+     * memory reserved for the context. Reuse the staged path below. */
+    if (e->backend == P36_BACKEND_VULKAN && !getenv("HR_VISION_STREAM") &&
+        !getenv("HR_KVTIER") && p36_vision_ensure_resident_gpu(e)) {
         p36_gpu_tensor *gpatch = p36_gpu_tensor_alloc_uninitialized((uint64_t)rows * 768u * sizeof(float));
         p36_gpu_tensor *gx = p36_gpu_tensor_alloc_uninitialized(base_values * sizeof(float));
         p36_gpu_tensor *gnorm = p36_gpu_tensor_alloc_uninitialized(base_values * sizeof(float));

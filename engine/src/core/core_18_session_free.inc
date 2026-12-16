@@ -183,6 +183,9 @@ static void p36_ple_prefetch(const p36_tokens *prompt, int p0, int p1) {
 
 static int p36_session_prefill_range(p36_session *s, const p36_tokens *prompt, int start,
                                      char *err, size_t errlen) {
+    /* Report the actual frontier after reuse, restore or fallback. A fully
+     * restored prompt has no prefill_chunk callback. */
+    if (s->progress) s->progress(s->progress_ud, "prefill_base", start, prompt->len);
     int i = start;
 #ifndef P36_NO_GPU
     if (start == 0 && p36_engine_uses_vulkan_runtime(s->engine)) {
@@ -291,6 +294,17 @@ static int p36_session_prefill_range(p36_session *s, const p36_tokens *prompt, i
     return 0;
 }
 
+int p36_session_vision_ctx(const p36_session *s) {
+    if (!s) return 0;
+#ifndef P36_NO_GPU
+    /* Cold slots are indexed by the sparse text path, never by dense image attention. */
+    if (s->engine && s->engine->variant == P36_VARIANT_QWEN4EXP &&
+        hrt_on() && 4ull * hrt.R < (uint64_t)s->ctx_size)
+        return (int)(4ull * hrt.R);
+#endif
+    return s->ctx_size;
+}
+
 /* Image pads alone cannot identify the image that conditioned the live state. */
 const p36_vision_span *p36_session_vision_spans(const p36_session *s, size_t *count) {
     if (count) *count = s && s->checkpoint_valid ? s->vision_count : 0;
@@ -300,6 +314,11 @@ const p36_vision_span *p36_session_vision_spans(const p36_session *s, size_t *co
 bool p36_session_vision_prefix_matches(const p36_session *s,
                                        const p36_vision_span *images, size_t count) {
     if (!s || !s->checkpoint_valid || (count && !images)) return false;
+#ifndef P36_NO_GPU
+    /* Restoring a short text anchor does not bring evicted rows back to
+     * their absolute positions. Rebuild before switching to dense attention. */
+    if (count && !s->vision_count && hrt.ring_lo) return false;
+#endif
     if (count < s->vision_count) return false;
     for (size_t i = 0; i < s->vision_count; i++) {
         const p36_vision_span *a = &s->vision_spans[i], *b = &images[i];
@@ -383,6 +402,22 @@ static size_t p36_hr_anchor_walk(p36_vulkan_runtime *rt, uint8_t *buf, int mode)
 
 static void p36_hr_anchor_drop(const p36_session *s) {
     for (int i = 0; i < P36_HR_ANCHOR_MAX; i++) if (g_hr_anchor[i].owner == s) g_hr_anchor[i].valid = false;
+}
+
+/* Text anchors cannot restore multimodal positions. Once this session
+ * enters vision, give their host allocations back to the local browser.
+ * The next text prefill recreates them on demand. */
+static void p36_hr_anchor_release_vision(const p36_session *s) {
+    size_t released = 0;
+    for (int i = 0; i < P36_HR_ANCHOR_MAX; i++) {
+        p36_hr_anchor *a = &g_hr_anchor[i];
+        if (a->owner != s) continue;
+        released += a->cap;
+        free(a->buf);
+        *a = (p36_hr_anchor){0};
+    }
+    if (released && getenv("HR_ANCHOR_LOG"))
+        fprintf(stderr, "p36: vision released text anchors bytes=%zu\n", released);
 }
 
 static void p36_hr_anchor_take(p36_session *s, bool has_logits) {
@@ -521,7 +556,8 @@ int p36_session_sync_vision(p36_session *s, const p36_tokens *prompt,
         if (err && errlen) snprintf(err, errlen, "vision prompts require the Vulkan backend");
         return 1;
     }
-    if (prompt->len <= 0 || prompt->len >= s->ctx_size) {
+    if (prompt->len <= 0 || prompt->len >= s->ctx_size ||
+        prompt->len > p36_session_vision_ctx(s)) {
         if (err && errlen) snprintf(err, errlen, "vision prompt exceeds context");
         return 1;
     }
@@ -531,6 +567,7 @@ int p36_session_sync_vision(p36_session *s, const p36_tokens *prompt,
     uint64_t previous_end = 0;
     for (size_t k = 0; k < image_count; k++) {
         const p36_vision_span *span = &images[k];
+        if (!p36_vision_grid_supported(s->engine, &span->embedding, err, errlen)) return 1;
         uint64_t end = (uint64_t)span->token_start + span->embedding.token_count;
         if ((!span->embedding.data && !(reuse && k < s->vision_count)) ||
             !span->embedding.token_count ||
@@ -572,6 +609,7 @@ int p36_session_sync_vision(p36_session *s, const p36_tokens *prompt,
     s->mtp_draft_valid = false;
     s->mtp_draft_token = -1;
 #ifndef P36_NO_GPU
+    p36_hr_anchor_release_vision(s);
     if (!reuse) p36_gpu_stream_expert_cache_reset_route_hotness();
     for (size_t k = first_image; k < image_count; k++) {
         const p36_vision_span *span = &images[k];

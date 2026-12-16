@@ -207,6 +207,7 @@ typedef struct {
     bool emitted_any;
     bool args_open;
     bool first_param;
+    size_t params_start;
     char *fn_name;
     char *param_name;
     char **ids;

@@ -368,39 +368,13 @@ static p36_think_mode enabled_think_mode(const agent_config *cfg) {
     return p36_think_mode_for_context(mode, cfg->gen.ctx_size);
 }
 
+#include "p36_chat_controls.h"
 static char *agent_chat_control_text(const char *text, bool *thinking) {
-    static const char think_off[] = "<|think_off|>";
-    static const char think_on[] = "<|think_on|>";
-    const char *remove = NULL;
-    size_t remove_len = 0;
-
     text = text ? text : "";
-    if (strstr(text, think_off)) {
-        if (thinking) *thinking = false;
-        remove = think_off;
-        remove_len = sizeof(think_off) - 1;
-    } else if (strstr(text, think_on)) {
-        if (thinking) *thinking = true;
-        remove = think_on;
-        remove_len = sizeof(think_on) - 1;
-    }
-
-    size_t len = strlen(text);
-    char *out = xmalloc(len + 1);
-    size_t used = 0;
-    while (remove) {
-        const char *p = strstr(text, remove);
-        if (!p) break;
-        size_t n = (size_t)(p - text);
-        memcpy(out + used, text, n);
-        used += n;
-        text = p + remove_len;
-    }
-    strcpy(out + used, text);
-    used += strlen(text);
-
+    char *out = xmalloc(strlen(text)+1);
+    p36_inline_controls(text, out, thinking, true);
     char *start = out;
-    char *end = out + used;
+    char *end = out + strlen(out);
     while (start < end && isspace((unsigned char)*start)) start++;
     while (end > start && isspace((unsigned char)end[-1])) end--;
     char *trimmed = xstrndup(start, (size_t)(end - start));
