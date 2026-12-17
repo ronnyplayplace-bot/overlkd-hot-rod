@@ -388,6 +388,7 @@ VULKAN_SHADERS := \
 	vulkan/bcq_dense_q6r_m8.spv \
 	vulkan/bcq_dense_q6r_m16.spv \
 	vulkan/bcq_hr04_q6r_vec.spv \
+	vulkan/bcq_hr05_pfq6.spv \
 	vulkan/bcq_dense_q6r_mm.spv \
 	vulkan/bcq_dense_q6r_mm_pitch33_pingpong.spv \
 	vulkan/bcq_dense_q6r_mm_pitch33.spv \
@@ -412,6 +413,7 @@ VULKAN_SHADERS := \
 	vulkan/bcq_sk_red_hclo.spv \
 	vulkan/bcq_sk_hcup.spv \
 	vulkan/bcq_hr04_q8r_vec.spv \
+	vulkan/bcq_hr05_strip.spv \
 	vulkan/bcq_dense_q8r_mm.spv \
 	vulkan/bcq_dense_q8r_mm_pitch33_pingpong.spv \
 	vulkan/bcq_hr04_hc.spv \
@@ -429,6 +431,7 @@ VULKAN_SHADERS := \
 	vulkan/bcq_hc_down_lo_m8.spv \
 	vulkan/bcq_hc_up_mean.spv \
 	vulkan/bcq_hc_up_mean_m2.spv \
+	vulkan/bcq_hr05_hc.spv \
 	vulkan/bcq_hc_up_mean_m4.spv \
 	vulkan/bcq_hc_up_mean_m8.spv \
 	vulkan/bcq_dense_f16_f32.spv \
@@ -446,6 +449,13 @@ VULKAN_SHADERS := \
 	vulkan/bcq_moe_down.spv \
 	vulkan/bcq_moe_down_tail.spv \
 	vulkan/bcq_moe_gate_up_mf.spv \
+	vulkan/bcq_hr05_gu.spv \
+	vulkan/bcq_hr05_dn.spv \
+	vulkan/bcq_hr05_q2.spv \
+	vulkan/bcq_hr05_q3.spv \
+	vulkan/bcq_hr05_p2.spv \
+	vulkan/bcq_hr05_p3.spv \
+	vulkan/bcq_hr05_q6.spv \
 	vulkan/bcq_hr04_vgu.spv \
 	vulkan/bcq_hr04_vd4.spv \
 	vulkan/bcq_hr04_vd8.spv \
@@ -453,6 +463,8 @@ VULKAN_SHADERS := \
 	vulkan/bcq_moe_tiles.spv \
 	vulkan/bcq_moe_gate_up_grp.spv \
 	vulkan/bcq_hr04_wave.spv \
+	vulkan/bcq_hr05_pfgu.spv \
+	vulkan/bcq_hr05_pfdn.spv \
 	vulkan/bcq_moe_gate_up_grp_pitch33.spv \
 	vulkan/bcq_moe_down_grp.spv \
 	vulkan/bcq_moe_down_grp_pitch33.spv \
@@ -539,6 +551,9 @@ vulkan/bcq_dense_q6r_m16.spv: vulkan/bcq_dense.comp
 vulkan/bcq_hr04_q6r_vec.spv: vulkan/bcq_hr04_q6r_vec.comp
 	$(GLSLC) --target-env=vulkan1.3 -O -o $@ $<
 
+vulkan/bcq_hr05_pfq6.spv: vulkan/bcq_hr05_pfq6.comp
+	$(GLSLC) --target-env=vulkan1.3 -O -o $@ $<
+
 vulkan/bcq_dense_q6r_mm.spv: vulkan/bcq_dense_q6r_mm_pitch33.comp
 	$(GLSLC) --target-env=vulkan1.3 -O -o $@ $<
 
@@ -550,6 +565,9 @@ vulkan/bcq_dense_q6r_mm_pitch33_pingpong.spv: vulkan/bcq_dense_q6r_mm_pitch33_pi
 
 vulkan/bcq_hr04_q8r_vec.spv: vulkan/bcq_hr04_q8r_vec.comp
 	$(GLSLC) --target-env=vulkan1.3 -O -o $@ $<
+
+vulkan/bcq_hr05_strip.spv: vulkan/bcq_hr05_strip.comp
+	$(GLSLC_OPT) --target-env=vulkan1.3 -O -o $@ $<
 
 vulkan/bcq_dense_q8r_mm.spv: vulkan/bcq_dense_q8r_mm_pitch33.comp
 	$(GLSLC) --target-env=vulkan1.3 -O -o $@ $<
@@ -589,6 +607,9 @@ vulkan/bcq_hc_up_mean_m2.spv: vulkan/bcq_hc_up_mean.comp
 
 vulkan/bcq_hc_up_mean_m8.spv: vulkan/bcq_hc_up_mean_m8.comp
 	$(GLSLC_OPT) --target-env=vulkan1.3 -O -DBM=8  -o $@ $<
+
+vulkan/bcq_hr05_hc.spv: vulkan/bcq_hr05_hc.comp
+	$(GLSLC_OPT) --target-env=vulkan1.3 -O -DBM=4 -o $@ $<
 
 vulkan/bcq_hc_up_mean_m4.spv: vulkan/bcq_hc_up_mean.comp
 	$(GLSLC) --target-env=vulkan1.3 -O -DBM=4 -o $@ $<
@@ -711,6 +732,27 @@ vulkan/bcq_moe_down_tail.spv: vulkan/bcq_moe_down_pair.comp
 vulkan/bcq_moe_gate_up_mf.spv: vulkan/bcq_moe_gate_up_pair.comp
 	$(GLSLC_OPT) --target-env=vulkan1.3 -O -DMFAST -o $@ $<
 
+vulkan/bcq_hr05_gu.spv: vulkan/bcq_hr05_gu.comp
+	$(GLSLC_OPT) --target-env=vulkan1.3 -O -DMFAST -o $@ $<
+
+vulkan/bcq_hr05_dn.spv: vulkan/bcq_hr05_dn.comp
+	$(GLSLC_OPT) --target-env=vulkan1.3 -O -DMFAST -DWITH_TAIL -o $@ $<
+
+vulkan/bcq_hr05_q2.spv: vulkan/bcq_hr05_q2.comp
+	$(GLSLC_OPT) --target-env=vulkan1.3 -O -DCODEC=8 -DRN=8 -DBM=2 -o $@ $<
+
+vulkan/bcq_hr05_q3.spv: vulkan/bcq_hr05_q3.comp
+	$(GLSLC_OPT) --target-env=vulkan1.3 -O -DCODEC=8 -DRN=8 -DBM=3 -o $@ $<
+
+vulkan/bcq_hr05_p2.spv: vulkan/bcq_hr05_p2.comp
+	$(GLSLC_OPT) --target-env=vulkan1.3 -O -DCODEC=8 -DRN=8 -DBM=2 -DOUT_PERM -o $@ $<
+
+vulkan/bcq_hr05_p3.spv: vulkan/bcq_hr05_p3.comp
+	$(GLSLC_OPT) --target-env=vulkan1.3 -O -DCODEC=8 -DRN=8 -DBM=3 -DOUT_PERM -o $@ $<
+
+vulkan/bcq_hr05_q6.spv: vulkan/bcq_hr05_q6.comp
+	$(GLSLC_OPT) --target-env=vulkan1.3 -O -DCODEC=7 -DBM=4 -o $@ $<
+
 vulkan/bcq_hr04_vgu.spv: vulkan/bcq_hr04_vgu.comp
 	$(GLSLC_OPT) --target-env=vulkan1.3 -O -DMFAST -o $@ $<
 
@@ -745,6 +787,12 @@ vulkan/bcq_moe_gate_up_grp_pitch33.spv: vulkan/bcq_moe_gate_up_grp_pitch33.comp
 	$(GLSLC) --target-env=vulkan1.3 -O -o $@ $<
 
 vulkan/bcq_hr04_wave.spv: vulkan/bcq_hr04_wave.comp
+	$(GLSLC) --target-env=vulkan1.3 -O -o $@ $<
+
+vulkan/bcq_hr05_pfgu.spv: vulkan/bcq_hr05_pfgu.comp
+	$(GLSLC) --target-env=vulkan1.3 -O -o $@ $<
+
+vulkan/bcq_hr05_pfdn.spv: vulkan/bcq_hr05_pfdn.comp
 	$(GLSLC) --target-env=vulkan1.3 -O -o $@ $<
 
 vulkan/bcq_moe_down_grp.spv: vulkan/bcq_moe_down_grp_pitch33.comp

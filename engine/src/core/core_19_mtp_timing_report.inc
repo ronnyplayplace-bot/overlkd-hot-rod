@@ -2266,10 +2266,32 @@ static unsigned hr04_mask(void) {
     return end[strspn(end, " \t\r\n")] ? 0 : (unsigned)mask;
 }
 
+
+static unsigned hr05_request_mode(void) {
+    const char *path = getenv("HR05_DEC_FILE");
+    const char *value = getenv("HR05_DEC");
+    char buf[32], *end;
+    if (path && *path) {
+        FILE *f = fopen(path, "rb");
+        if (!f) return 0;
+        size_t n = fread(buf, 1, sizeof(buf), f);
+        bool ok = !ferror(f) && n < sizeof(buf) && !memchr(buf, 0, n);
+        fclose(f);
+        if (!ok) return 0;
+        buf[n] = 0;
+        value = buf;
+    }
+    if (!value || *value < '0' || *value > '9') return 0;
+    unsigned long mode = strtoul(value, &end, 10);
+    if (mode > 63 || end[strspn(end, " \t\r\n")]) return 0;
+    return (unsigned)mode;
+}
+
 void p36_rod04_begin(p36_session *s) {
     const char *v = getenv("HR04_STATS");
     memset(&s->rod04, 0, sizeof(s->rod04));
     s->rod04.mode = hr04_mask();
+    s->rod04.dec05 = hr05_request_mode();
     s->rod04.stats = v && !strcmp(v, "1");
 }
 
@@ -2304,11 +2326,12 @@ void p36_rod04_note(p36_session *s, int pos, int cn, int kept, bool sampled) {
     fprintf(stderr, "p36: rod04 pos=%d mode=%u kind=%d st=%d vn=%d cn=%d kept=%d "
             "calls=%d mtp=%d ma=%d mr=%d lookup=%d la=%d lr=%d copy=%d ca=%d "
             "reject=%d tie=%d gate=%d stop=%d pair=%d reuse=%d split=%d "
-            "m1=%.3f m2=%.3f m3=%.3f\n",
+            "m1=%.3f m2=%.3f m3=%.3f dec=%u gu05=%u dn05=%u q805=%u extra05=%d q605=%u\n",
             pos, p->mode, p->kind, sampled, vn, cn, kept, b->attempts, b->mtp,
             ma, mr, b->lookup, la, lr, b->copy, b->copy ? cn - 1 : 0, reject,
             b->tie, b->gate, b->stop, b->pairs, b->reuse, b->split,
-            (double)b->margin[1], (double)b->margin[2], (double)b->margin[3]);
+            (double)b->margin[1], (double)b->margin[2], (double)b->margin[3],
+            p->dec05, b->dispatch05[0], b->dispatch05[1], b->dispatch05[2], b->extra05, b->dispatch05[3]);
 }
 
 #ifndef P36_NO_GPU
@@ -2541,7 +2564,12 @@ int p36_session_eval_speculative(p36_session *s, int first_token,
             if (hr_sd)
                 hr_sd_draft(rt, start_pos + (uint32_t)verify_n, verify_n, stochastic ? 1 : 0, prev_token, tok,
                             use_spec_path ? -1 : rt->q4_mtp_fh_top2, margin);
-            if (!hr_sd && e->mtp_margin > 0.0f && margin < e->mtp_margin) {
+            const bool extra05 = (s->rod04.dec05 & 8u) && !use_spec_path &&
+                !hr_sd && !hr_rj && !s->rod04.kind && g_p36_qwen4.mtp_bcq_ready &&
+                verify_n == 3 && mtp_cap_base == 4 && mtp_cap == 4 && e->mtp_margin == 1.0f &&
+                margin >= 0.0f && margin < 1.0f && r04->margin[1] >= 2.0f && r04->margin[2] >= 2.0f;
+            if (extra05) r04->extra05 = 1;
+            if (!extra05 && !hr_sd && e->mtp_margin > 0.0f && margin < e->mtp_margin) {
                 hr_rj_gate_tok = tok;
                 hr_rj_gate_m = margin;
                 r04->gate = verify_n;

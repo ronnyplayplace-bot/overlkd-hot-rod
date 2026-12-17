@@ -18,7 +18,11 @@ typedef struct p36_gpu_tensor p36_gpu_tensor;
 
 int p36_gpu_init(void);
 bool p36_gpu_prepare_prefill_pair(void);
+void hr05_strip_set(bool enabled);
 void hr04_dense_set(unsigned mode);
+void hr05_q6_set(bool on);
+void hr05_pf_set(bool enabled, bool down, bool routes);
+void hr05_decoder(unsigned mode, unsigned *counts);
 bool hr04_bcq_switch(unsigned mode, p36_gpu_tensor *mid, p36_gpu_tensor *mid16,
                       p36_gpu_tensor *embed, p36_gpu_tensor *ple);
 void p36_gpu_cleanup(void);

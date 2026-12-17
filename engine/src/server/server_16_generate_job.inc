@@ -871,6 +871,13 @@ static void generate_job(server *s, server_slot *slot, job *j) {
 
 #ifndef P36_NO_GPU
     if (spec_prof) p36_gpu_prof_report("decode");
+    /* Only the lab comparison requests this. Record IDs before SSE rendering. */
+    if (getenv("HR05_IDS") && !strcmp(getenv("HR05_IDS"), "1")) {
+        fprintf(stderr, "HR05_IDS n=%d ids=", (int)generated_tokens.len);
+        for (int i=0; i<(int)generated_tokens.len; ++i)
+            fprintf(stderr, "%s%d", i ? "," : "", generated_tokens.v[i]);
+        fputc('\n', stderr);
+    }
 #endif
     server_generation_leave(s);
     free(leak);

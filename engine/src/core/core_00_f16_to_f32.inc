@@ -853,6 +853,8 @@ struct p36_engine {
 
 typedef struct {
     int vn, mtp, lookup, gate, attempts, pairs, copy, tie, stop, reuse, split;
+    unsigned dispatch05[4];
+    int extra05;
     int bucket[P36_MTP_MAX_DRAFT];
     float margin[P36_MTP_MAX_DRAFT];
 } hr04_block;
@@ -861,6 +863,7 @@ typedef struct {
     unsigned mode;
     bool stats;
     int kind;
+    unsigned dec05;
     hr04_block block;
     struct { unsigned tries, hits, probes; } depth[4][P36_MTP_MAX_DRAFT][2];
 } hr04_policy;

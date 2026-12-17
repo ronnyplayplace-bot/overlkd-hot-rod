@@ -33,7 +33,7 @@ mkdir -p -m 700 -- "$tier"
 [[ -O "$tier" && -w "$tier" && $(stat -Lc %a -- "$tier") == 700 ]] || { echo 'Use a writable private tier directory (mode 700)' >&2; exit 2; }
 read -r blocks size < <(stat -f -c '%a %S' -- "$tier")
 ((blocks * size > 24 * 1024**3)) || { echo 'Keep over 24 GiB free on the NVMe tier' >&2; exit 2; }
-for key in "${!HR_@}" "${!HR04_@}" "${!P36_@}"; do unset "$key"; done
+for key in "${!HR_@}" "${!HR04_@}" "${!HR05_@}" "${!P36_@}"; do unset "$key"; done
 export P36_SHADER_DIR="$root" P36_BCQ_FIT=1 P36_BCQ_FIXED_KV=0
 export HR_BCQ_BLOCK_MIB=512 HR_VISION_STREAM=1 HR_COPYRUN=1 HR_COPYRUN_HEADG=16
 export HR_KVTIER=3072,1024,64,128,1 HR_KVTIER_DIR="$tier" HR_ANCHOR=1
@@ -46,6 +46,7 @@ if [[ $context == AUTO ]]; then
   export HR_DYNAMIC_MTP=1 HR_BCQ_BANKS=0 HR_DYNAMIC_AUDIT=1
   export HR04_MODE=128 HR_VERIFY04=g HR_DENSE04=f HR04_DENSE=6
   export HR04_PLE=1 HR04_IMAGE_CACHE=1 HR_ANCHOR_TIER=1
+  export HR05_DEC=37 HR05_PF=0 HR05_STRIP=1 HR05_Q6=1 HR05_DN=1
   mode=dynamic-MTP
 elif [[ $context != 128K ]]; then
   export HR_KVTIER_REFILL=1 HR_KVTIER_COMPACT_WANT=1 HR_RESERVE_NO_MTP=1

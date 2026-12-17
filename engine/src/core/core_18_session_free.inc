@@ -186,6 +186,90 @@ static void p36_ple_prefetch(const p36_tokens *prompt, int p0, int p1) {
 #ifndef P36_NO_GPU
 #include "hr04_pair.h"
 
+static bool hr05_strip_read(void) {
+    const char *path = getenv("HR05_STRIP_FILE");
+    if (!path || !*path) {
+        const char *opt = getenv("HR05_STRIP");
+        return opt && !strcmp(opt, "1");
+    }
+    FILE *f = fopen(path, "rb");
+    if (!f) return false;
+    int mode = fgetc(f);
+    int end = fgetc(f);
+    bool valid = true;
+    if (end == '\r') {
+        end = fgetc(f);
+        valid = end == '\n';
+    }
+    if (end == '\n') end = fgetc(f);
+    valid = valid && !ferror(f) && end == EOF && mode == '1';
+    fclose(f);
+    return valid;
+}
+
+static bool hr05_dn_read(void) {
+    const char *path = getenv("HR05_DN_FILE");
+    if (!path || !*path) {
+        const char *opt = getenv("HR05_DN");
+        return opt && !strcmp(opt, "1");
+    }
+    FILE *f = fopen(path, "rb");
+    if (!f) return false;
+    int mode = fgetc(f);
+    int end = fgetc(f);
+    bool valid = true;
+    if (end == '\r') {
+        end = fgetc(f);
+        valid = end == '\n';
+    }
+    if (end == '\n') end = fgetc(f);
+    valid = valid && !ferror(f) && end == EOF && mode == '1';
+    fclose(f);
+    return valid;
+}
+
+static bool hr05_pf_read(void) {
+    const char *path = getenv("HR05_PF_FILE");
+    if (!path || !*path) {
+        const char *opt = getenv("HR05_PF");
+        return opt && !strcmp(opt, "1");
+    }
+    FILE *f = fopen(path, "rb");
+    if (!f) return false;
+    int mode = fgetc(f);
+    int end = fgetc(f);
+    bool valid = true;
+    if (end == '\r') {
+        end = fgetc(f);
+        valid = end == '\n';
+    }
+    if (end == '\n') end = fgetc(f);
+    valid = valid && !ferror(f) && end == EOF && mode == '1';
+    fclose(f);
+    return valid;
+}
+
+static bool hr05_q6_read(void) {
+    const char *path = getenv("HR05_Q6_FILE");
+    if (!path || !*path) {
+        const char *v = getenv("HR05_Q6");
+        return v && !strcmp(v, "1");
+    }
+    FILE *f = fopen(path, "rb");
+    if (!f) return false;
+    int mode = fgetc(f);
+    int end = fgetc(f);
+    bool valid = true;
+    if (end == '\r') {
+        end = fgetc(f);
+        valid = end == '\n';
+    }
+    if (end == '\n') end = fgetc(f);
+    valid = valid && !ferror(f) && end == EOF && mode == '1';
+    fclose(f);
+    return valid;
+}
+
 static unsigned hr04_dense_read(void) {
     const char *path = getenv("HR04_DENSE_FILE");
     if (!path || !*path) {
@@ -218,8 +302,16 @@ static int p36_session_prefill_range(p36_session *s, const p36_tokens *prompt, i
     const char *pf_env = getenv("P36_PREFILL_PROF");
     const bool pf_prof = pf_env && pf_env[0] && p36_engine_uses_vulkan_runtime(s->engine) &&
                          prompt->len - start >= atoi(pf_env);
+    const bool q6_prefill = prompt->len - start >= 128 && !s->vision_state &&
+        !s->rope_delta && g_p36_shape.variant == P36_VARIANT_QWEN4EXP && hr05_q6_read();
+    const bool strip05 = !s->vision_state && !s->rope_delta && hr05_strip_read();
     const unsigned dense_mode = !s->vision_state && !s->rope_delta &&
         g_p36_shape.variant == P36_VARIANT_QWEN4EXP ? hr04_dense_read() : 0u;
+    const bool hr05_text = prompt->len - start >= 512 &&
+        !s->vision_state && !s->rope_delta && g_p36_shape.variant == P36_VARIANT_QWEN4EXP;
+    const bool hr05_down = hr05_text && hr05_dn_read();
+    const bool hr05_enable = hr05_text && hr05_pf_read();
+    const char *hr05_diag = hr05_text ? getenv("HR05_ROUTES") : NULL;
     hr04_pair pair = { .mode = hr04_prefill_mode() };
     hr04_lookahead look = {0};
     if (prompt->len-start >= 1024 && !s->vision_state && !s->rope_delta &&
@@ -299,9 +391,15 @@ static int p36_session_prefill_range(p36_session *s, const p36_tokens *prompt, i
         if (p36_engine_uses_vulkan_runtime(s->engine)) {
             p36_vulkan_runtime *vrt = (p36_vulkan_runtime *)s->runtime;
             if (look.prompt && vrt) vrt->hr04_ple = &look;
+            hr05_q6_set(q6_prefill);
+            hr05_strip_set(strip05);
             hr04_dense_set(dense_mode);
+            hr05_pf_set(hr05_enable, hr05_down, hr05_diag && !strcmp(hr05_diag, "1"));
             ok = p36_forward_tokens_vulkan(s, prompt->v + i, (uint32_t)n,
                                            (uint32_t)i, compute_logits);
+            hr05_pf_set(false, false, false);
+            hr05_q6_set(false);
+            hr05_strip_set(false);
             hr04_dense_set(0u);
             if (look.prompt && vrt) vrt->hr04_ple = NULL;
         } else

@@ -1,5 +1,13 @@
 # Changelog
 
+## v1.4.1 – 2026-12-17
+
+Auto now shares more work across the GPU during draft verification and prompt processing. It uses smaller tiles for the expert down projection. The v2 Large weights, draft weights, manual profiles and context limits are unchanged.
+
+On one BC-250 the warm six-task coding comparison went from 171.39 to 176.23 tokens/s. Fresh 8K prefill went from 1,005 to 1,046 tokens/s. Workload, cache state and paging matter. At 32K, generated text differed with asynchronous paging. All 96 output token IDs matched in a separate fixed-selection check.
+
+The Pi client reminds the model to check field names and units after tool calls in long indexed tasks. It can still confuse identifiers and values. The 65,536-position multimodal limit includes text and output. Use the same model files and rebuild the engine in a separate directory.
+
 ## v1.4.0 – 2026-12-17
 
 - Auto is now the default on AMD BC-250. It grows the attention index up to a 1,048,576-position text window and releases MTP under memory pressure. Use `--context 128K` for the previous fixed default. Manual 256K, 512K and 1M continue to run without MTP.

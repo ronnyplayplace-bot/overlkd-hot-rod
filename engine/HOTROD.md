@@ -11,6 +11,10 @@ The Git history shows the exact split: the first engine commit is the unchanged
 upstream subset, followed by the vendored Vulkan headers, the HOT ROD kernels
 and the HOT ROD runtime.
 
+## v1.4.1
+
+Auto enables shared residual loads, small verification kernels, tiled Q8R and Q6R prefill, and smaller down-projection tiles. Gate/up prefill keeps 16-row tiles. The launcher clears inherited HR05_ overrides. Use the launcher defaults for supported combinations. Manual profiles keep their previous settings.
+
 ## v1.4.0
 
 The [launcher](../hotrod) enables HR_DYNAMIC_MTP in Auto. The sparse attention index grows in chunks. At a request boundary the engine estimates remaining memory, frees draft weights and scratch space if needed, and preserves the target model's state. HR_ANCHOR_TIER and HR04_IMAGE_CACHE support prefix restoration. The [guide](../INSTALL.md) covers capacity, measurements and rollback.

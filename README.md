@@ -8,7 +8,7 @@
 
 Local AI for game development on AMD BC-250. **HOT ROD** is OVERLKD Studio’s project to make repurposed hardware useful for everyday coding, rapid prototyping, and iteration. It combines a Vulkan inference engine, local clients, and an enclosure designed around the board.
 
-**v1.4.0 · HOTROD-CODER v2 Large · Auto context up to 1M · AMD BC-250 · Vulkan · Linux**
+**v1.4.1 · HOTROD-CODER v2 Large · Auto context up to 1M · AMD BC-250 · Vulkan · Linux**
 
 [Install](INSTALL.md) · [Engine](#engine-and-model) · [Benchmark kit](#quickstart) · [Benchmarks](#benchmarks) · [Hugging Face evaluation](https://huggingface.co/spaces/overlkd/hot-rod-development-preview) · [Roadmap](#roadmap) · [Credits](THIRD_PARTY.md) · [Discover our games & software](#discover-our-games--software)
 
@@ -16,7 +16,9 @@ Local AI for game development on AMD BC-250. **HOT ROD** is OVERLKD Studio’s p
 
 [**HOTROD-CODER v2 Large**](https://huggingface.co/overlkd/HOTROD-CODER-v2-Large-BCQ) runs locally on a 16 GB BC-250 with the [Vulkan engine](engine/) and NVMe storage. The [smaller v2](https://huggingface.co/overlkd/HOTROD-CODER-v2-BCQ) and its [v1.2.0 instructions](https://github.com/ronnyplayplace-bot/overlkd-hot-rod/blob/v1.2.0/INSTALL.md) remain available.
 
-### What changed in v1.4.0
+### What changed in v1.4.1
+
+In a warm comparison on one BC-250, Auto generated fresh code at 176.23 tokens/s, up from 171.39. The Pi client now reminds the model to distinguish record IDs from field values after a tool call.
 
 **Auto** keeps one server running as your conversation grows. It starts with speculative decoding (MTP) and releases the draft model when the next request needs more memory. The text limit is 1,048,576 positions including output. Use `--context 128K` for the previous fixed default. Manual 256K, 512K and 1M remain available.
 
@@ -107,7 +109,7 @@ These reports document separate model and workload configurations. See the indiv
 
 | Track | Status |
 | --- | --- |
-| **STABLE** | v1.4.0 defaults to Auto. Use --context 128K for the v1.3.0 default. |
+| **STABLE** | v1.4.1 defaults to Auto. Use --context 128K for the v1.3.0 default. |
 | **LAB** | Adaptive MTP widths have serial-equivalence evidence on a narrow workload. Long-context allocation, separate API and client checks, and broader independent quality checks are ongoing. |
 | **V1** | Deliver the complete reproducible engine and local tooling, a Studio quantization with documented lineage and independent validation, a clean installer with rollback, and a physically fit-tested printable enclosure with validated cooling. Qualify agreed throughput, latency, context, memory and quality milestones on representative workloads. |
 

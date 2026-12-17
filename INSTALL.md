@@ -1,4 +1,4 @@
-# Run HOT ROD v1.4.0 on an AMD BC-250
+# Run HOT ROD v1.4.1 on an AMD BC-250
 
 Use this guide for **HOTROD-CODER v2 Large (BCQ)** on Linux. It starts one server on the loopback interface. The engine is built from source. The model and optional image projector are separate downloads.
 
@@ -20,8 +20,8 @@ Check that the AMD GPU appears through RADV before continuing.
 ## 2. Build alongside the previous version
 
 ~~~bash
-git clone --branch v1.4.0 --single-branch https://github.com/ronnyplayplace-bot/overlkd-hot-rod.git hotrod-1.4.0
-cd hotrod-1.4.0/engine
+git clone --branch v1.4.1 --single-branch https://github.com/ronnyplayplace-bot/overlkd-hot-rod.git hotrod-1.4.1
+cd hotrod-1.4.1/engine
 make -j2 p36-server p36_test GLSLC_OPT=glslc
 ./p36_test --qwen-tool-call-format --server
 test -x ./p36-server
@@ -68,7 +68,7 @@ TIER="$HOME/.cache/hotrod-kvtier"
 bash ../hotrod --model "$MODEL" --tier "$TIER" "${VISION[@]}"
 ~~~
 
-Use Ctrl+C and wait for exit before switching. In the same shell, select one of the following values and run the second command. The launcher clears inherited HR_, HR04_ and P36_ tuning variables for the child process. It leaves board settings unchanged.
+Use Ctrl+C and wait for exit before switching. In the same shell, select one of the following values and run the second command. The launcher clears inherited HR_, HR04_, HR05_ and P36_ tuning variables for the child process. It leaves board settings unchanged.
 
 ~~~bash
 CONTEXT=128K
@@ -140,6 +140,28 @@ Follow the [Pi client guide](client/README.md) to enable local source quotations
 ## Measurements
 
 One 16 GB AMD BC-250, CachyOS, RADV, v2 Large. The long test used the Studio Pi integration on Windows, High thinking and an indexed conversation. The portable client shares the index, plan recognition and projection logic. It uses standard Pi tools and a separate local bridge. The portable client and the Studio integration have different tool sets.
+
+### v1.4.1 Auto
+
+| Workload | Previous path | New path |
+|---|---:|---:|
+| Fresh code, six prompts × 400 tokens, ABBA | 169.93 | 176.27 |
+| Warm return pair from the same run | 171.39 | 176.23 |
+| 2,036 fresh positions | 1,132 | 1,174 |
+| 8,174 fresh positions | 1,005 | 1,046 |
+| 32,740 fresh positions | 853 | 893 |
+
+Rates are tokens per second on one board. The comparison switched kernels in the same build at 2 GHz. The initial baseline round had more disk reads. The warm pair is the better estimate of the code speedup. All six tasks had identical output token IDs. Prefill used zero cached positions. The 32K row is a single pair with different disk activity. Its greedy answers diverged at token 21 under asynchronous paging. In a separate check with fixed KV page selection, all 96 generated IDs matched. Fixed selection was only used for diagnosis. Expect variation in normal use.
+
+We reopened a copy of the v1.4.0 indexed Pi conversation after its 256K checks. Rebuilding the prefix took 955.7 seconds for 527,153 input positions. The next step reused 535,116 positions and added 492,377 in 1,982.5 seconds (248.36 tokens/s). Its first response decoded at 37.33 tokens/s. The session reached 1,036,357 positions. A calculation and two retrieval checks passed at each of the 512K and 1M checkpoints. This does not measure a cold million-token request.
+
+Auto released 166 MTP tensors in 1.03 seconds. The target state checksum was unchanged. The next fresh prefix reloaded MTP in 0.96 seconds. After the long run the portable Pi client read a number from an image and recalled an earlier word. The combined image, text and output limit remains 65,536 positions.
+
+The server binary and all 430 shaders rebuilt from these sources matched the tested files byte for byte. The server and tool-call format tests passed. The manual profiles were checked for argument and environment selection. The new kernels are enabled in Auto only.
+
+A short test with the old and new Pi reminders produced the wrong price with both. Specifying the value field and the ordering field separately worked with both. Verify calculations independently. The new reminder is a wording change with no proven accuracy gain.
+
+## Historical v1.4.0 results
 
 ### Growing conversation
 

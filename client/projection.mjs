@@ -41,7 +41,7 @@ export function annotator() {
         "Follow the user's tool and output restrictions. Do not copy data into a shell. ---\n\n";
       const hint = planHint(parts.at(-1));
       if(hint && parts.at(-1).length>=8192 && used+Buffer.byteLength(note+hint)<=allowance)
-        reminder="\n\n[Local index refresh. Same source lines, not new occurrences. The tool result is above. Each source location identifies one occurrence. Repeated matches are references to the original input.]"+note;
+        reminder="\n\n[Local index refresh. Same occurrences. Tool result above. Check field names and units. When selecting a record by version or ID, read the requested value from that record.]"+note;
       const size = Buffer.byteLength(note+hint);
       if (size + used > allowance) return m;
       used += size;

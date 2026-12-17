@@ -115,3 +115,24 @@ test("only one completed batch threshold is deferred, including in JSON mode", (
   assert.deepEqual(send("session_before_compact", compact, { mode: "json" }), { cancel: true });
   assert.equal(send("session_before_compact", compact), undefined);
 });
+
+test("tool refresh keeps selector and value fields intact and does not change saved messages", () => {
+  const input = user(doc.replace("PARCEL series 23 selected", "PARCEL version=4 amount=53"));
+  const messages = [input, ...Array.from({ length: 3 }, () => ({ role: "tool", content: "ok" }))];
+  const saved = structuredClone(messages);
+  const project = annotator();
+  const turn = project(messages, 1048576);
+  assert.deepEqual(messages, saved);
+  assert.equal(turn.count, 3);
+  assert.ok(turn.used <= 65536);
+  assert.deepEqual(project([input], 1048576).output[0], turn.output[0]);
+  for (const result of turn.output.slice(1, 3)) {
+    assert.match(result.content, /^ok\n\n\[Local index refresh/);
+    assert.match(result.content, /Check field names and units/);
+    assert.match(result.content, /PARCEL version=4 amount=53/);
+  }
+  assert.deepEqual(turn.output[3], messages[3]);
+  for (const size of [131072, 262144]) {
+    assert.deepEqual(project(messages, size).output.slice(1), messages.slice(1));
+  }
+});

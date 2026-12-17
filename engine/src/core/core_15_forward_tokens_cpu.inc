@@ -3054,9 +3054,14 @@ static bool p36_vulkan_verify_suffix_forward(p36_session *s,
      * the Hadamard rotation of the output weight when the loader pre-
      * rotated it, which a plain matmul on rt->norm would miss. */
     const bool wide = rt->rod04_split_snapshot && rt->rod04_wide_tile && n_tok >= 5u && n_tok <= 8u;
+    const bool dec05 = (s->rod04.dec05 & 55u) && n_tok >= 2u && n_tok <= 4u &&
+        s->engine->variant == P36_VARIANT_QWEN4EXP && s->engine->model.is_bcq &&
+        rt->mtp_enabled && g_p36_qwen4.mtp_bcq_ready;
+    if (dec05) hr05_decoder(s->rod04.dec05, s->rod04.block.dispatch05);
     if (wide) p36_gpu_rod04_wide(rt->rod04_wide_tile);
     bool fwd = p36_forward_tokens_vulkan_into(s, tokens, NULL, NULL,
                                               n_tok, pos0, rt->spec_logits, true);
+    if (dec05) hr05_decoder(0, NULL);
     if (wide) p36_gpu_rod04_wide(0);
     rt->qsa_split_verify = false;
     p36_gpu_set_micro_batch(false);

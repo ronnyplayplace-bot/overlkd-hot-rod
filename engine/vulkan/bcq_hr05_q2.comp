@@ -1,0 +1,148 @@
+#version 460
+/* BCQ direct-F32-input dense GEMV/GEMM (no separate F32->F16 pass needed for unrotated weights).
+ * Compiled with -DCODEC= and -DBM=:
+ *   8  = q8r (row-major signed int8, packed f16 scales per 128 weights)
+ *   16 = raw F16 [N, K] (row-major 16-bit floats, e.g. output_hc_down/up)
+ *   BM = 1 (decode) or 8 (small batch). Large M uses bcq_dense_q8r_mm (128x64 LDS GEMM).
+ * Must run with requiredSubgroupSize = 32. */
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_control_flow_attributes : require
+
+#ifndef CODEC
+#define CODEC 8
+#endif
+#ifndef BM
+#define BM 1
+#endif
+#ifndef RN
+#define RN 1
+#endif
+
+layout(local_size_x = 256) in;
+
+layout(std430, binding = 0) readonly buffer W4 { uvec4 w4[]; };
+layout(std430, binding = 0) readonly buffer W1 { uint  w1[]; };
+layout(std430, binding = 1) readonly restrict buffer X4 { vec4 x4[]; };
+layout(std430, binding = 2) buffer Y { float y[]; };
+#ifdef HC_LO
+layout(std430, binding = 3) writeonly buffer Inj { float inj[]; };
+#elif defined(OUT_PERM)
+layout(std430, binding = 3) readonly buffer Perm { uint perm[]; };
+#endif
+
+layout(push_constant) uniform PC {
+    uint base_w;    /* matrix base offset in w1[] words (multiple of 16) */
+    uint N, K, M;
+    uint sc_off_w;  /* offset from base_w in u32 words (q8r scales) */
+    uint lpr;       /* lanes per row: power of 2 <= 32 (8, 16, or 32) */
+    uint flags;     /* bit 0: accumulate into Y */
+} pc;
+
+#if CODEC == 8
+float read_scale_f16(uint row, uint g, uint ng) {
+    const uint si = row * ng + g;
+    const f16vec2 sp = unpackFloat2x16(w1[pc.base_w + pc.sc_off_w + (si >> 1u)]);
+    return float((si & 1u) == 0u ? sp.x : sp.y);
+}
+#endif
+
+void main() {
+    const uint m0 = gl_WorkGroupID.y * uint(BM);
+    if (m0 >= pc.M) return;
+
+    const uint LPR = 32u;
+    const uint gtid = gl_WorkGroupID.x * 256u + gl_LocalInvocationID.x;
+    const uint row_base = (gtid / LPR) * uint(RN);
+    const uint j = gtid % LPR;
+    if (row_base >= pc.N) return;
+
+    const uint k4 = pc.K >> 2u; /* vec4s per token */
+#if CODEC == 8 && RN > 1
+    const uint ng = pc.K >> 7u;
+    const uint nl = pc.K >> 4u;
+    const uint bw4 = pc.base_w >> 2u;
+    uint row_r[RN];
+    uint rw4[RN];
+    float acc[RN][BM];
+    [[unroll]] for (uint r = 0u; r < uint(RN); r++) {
+        row_r[r] = min(row_base + r, pc.N - 1u);
+        rw4[r] = bw4 + row_r[r] * nl;
+        [[unroll]] for (uint t = 0u; t < uint(BM); t++) acc[r][t] = 0.0;
+    }
+    uint xb_row[BM];
+    [[unroll]] for (uint t = 0u; t < uint(BM); t++) {
+        xb_row[t] = min(m0 + t, pc.M - 1u) * k4;
+    }
+    for (uint li = j; li < nl; li += LPR) {
+        uvec4 w[RN];
+        float sc[RN];
+        const uint g = li >> 3u;
+        [[unroll]] for (uint r = 0u; r < uint(RN); r++) {
+            w[r] = w4[rw4[r] + li];
+            sc[r] = read_scale_f16(row_r[r], g, ng);
+        }
+        const uint li4 = li << 2u;
+        [[unroll]] for (uint t = 0u; t < uint(BM); t++) {
+            const uint xb = xb_row[t] + li4;
+            const vec4 x0 = x4[xb];
+            const vec4 x1 = x4[xb + 1u];
+            const vec4 x2 = x4[xb + 2u];
+            const vec4 x3 = x4[xb + 3u];
+            [[unroll]] for (uint r = 0u; r < uint(RN); r++) {
+                acc[r][t] += sc[r] * (dot(vec4(unpack8(int(w[r].x))), x0)
+                                    + dot(vec4(unpack8(int(w[r].y))), x1)
+                                    + dot(vec4(unpack8(int(w[r].z))), x2)
+                                    + dot(vec4(unpack8(int(w[r].w))), x3));
+            }
+        }
+    }
+    const bool hi16 = (j & 16u) != 0u;
+    float v16_0 = acc[0][0] + subgroupShuffleXor(acc[0][0], 16u);
+    float v16_1 = acc[1][0] + subgroupShuffleXor(acc[1][0], 16u);
+    float v16_2 = acc[2][0] + subgroupShuffleXor(acc[2][0], 16u);
+    float v16_3 = acc[3][0] + subgroupShuffleXor(acc[3][0], 16u);
+    float v16_4 = acc[4][0] + subgroupShuffleXor(acc[4][0], 16u);
+    float v16_5 = acc[5][0] + subgroupShuffleXor(acc[5][0], 16u);
+    float v16_6 = acc[6][0] + subgroupShuffleXor(acc[6][0], 16u);
+    float v16_7 = acc[7][0] + subgroupShuffleXor(acc[7][0], 16u);
+    float v16_8 = acc[0][1] + subgroupShuffleXor(acc[0][1], 16u);
+    float v16_9 = acc[1][1] + subgroupShuffleXor(acc[1][1], 16u);
+    float v16_10 = acc[2][1] + subgroupShuffleXor(acc[2][1], 16u);
+    float v16_11 = acc[3][1] + subgroupShuffleXor(acc[3][1], 16u);
+    float v16_12 = acc[4][1] + subgroupShuffleXor(acc[4][1], 16u);
+    float v16_13 = acc[5][1] + subgroupShuffleXor(acc[5][1], 16u);
+    float v16_14 = acc[6][1] + subgroupShuffleXor(acc[6][1], 16u);
+    float v16_15 = acc[7][1] + subgroupShuffleXor(acc[7][1], 16u);
+    const bool hi8 = (j & 8u) != 0u;
+    float v8_0 = (hi8 ? v16_8 : v16_0) + subgroupShuffleXor(hi8 ? v16_0 : v16_8, 8u);
+    float v8_1 = (hi8 ? v16_9 : v16_1) + subgroupShuffleXor(hi8 ? v16_1 : v16_9, 8u);
+    float v8_2 = (hi8 ? v16_10 : v16_2) + subgroupShuffleXor(hi8 ? v16_2 : v16_10, 8u);
+    float v8_3 = (hi8 ? v16_11 : v16_3) + subgroupShuffleXor(hi8 ? v16_3 : v16_11, 8u);
+    float v8_4 = (hi8 ? v16_12 : v16_4) + subgroupShuffleXor(hi8 ? v16_4 : v16_12, 8u);
+    float v8_5 = (hi8 ? v16_13 : v16_5) + subgroupShuffleXor(hi8 ? v16_5 : v16_13, 8u);
+    float v8_6 = (hi8 ? v16_14 : v16_6) + subgroupShuffleXor(hi8 ? v16_6 : v16_14, 8u);
+    float v8_7 = (hi8 ? v16_15 : v16_7) + subgroupShuffleXor(hi8 ? v16_7 : v16_15, 8u);
+    const bool hi4 = (j & 4u) != 0u;
+    float v4_0 = (hi4 ? v8_4 : v8_0) + subgroupShuffleXor(hi4 ? v8_0 : v8_4, 4u);
+    float v4_1 = (hi4 ? v8_5 : v8_1) + subgroupShuffleXor(hi4 ? v8_1 : v8_5, 4u);
+    float v4_2 = (hi4 ? v8_6 : v8_2) + subgroupShuffleXor(hi4 ? v8_2 : v8_6, 4u);
+    float v4_3 = (hi4 ? v8_7 : v8_3) + subgroupShuffleXor(hi4 ? v8_3 : v8_7, 4u);
+    const bool hi2 = (j & 2u) != 0u;
+    float v2_0 = (hi2 ? v4_2 : v4_0) + subgroupShuffleXor(hi2 ? v4_0 : v4_2, 2u);
+    float v2_1 = (hi2 ? v4_3 : v4_1) + subgroupShuffleXor(hi2 ? v4_1 : v4_3, 2u);
+    const bool hi1 = (j & 1u) != 0u;
+    float v1_0 = (hi1 ? v2_1 : v2_0) + subgroupShuffleXor(hi1 ? v2_0 : v2_1, 1u);
+    const uint row = row_base + (j & 7u);
+    const uint m = j >> 3u;
+    if (m < uint(BM) && row < pc.N) {
+#ifdef OUT_PERM
+        y[m * pc.N + perm[row]] = v1_0;
+#else
+        y[m * pc.N + row] = v1_0;
+#endif
+    }
+#endif
+}
