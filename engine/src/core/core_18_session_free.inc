@@ -1,9 +1,11 @@
+static void hri_release_owner(const p36_session *s);
 #ifndef P36_NO_GPU
 static void p36_hr_anchor_drop(const p36_session *s);
 static void p36_hr_anchor_take(p36_session *s, bool has_logits);
 #endif
 void p36_session_free(p36_session *s) {
 #ifndef P36_NO_GPU
+    if (s) hri_release_owner(s);
     if (s) p36_hr_anchor_drop(s);
 #endif
     if (!s) return;
@@ -181,6 +183,28 @@ static void p36_ple_prefetch(const p36_tokens *prompt, int p0, int p1) {
     else { free(j->addr); free(j->len); free(j); }
 }
 
+#ifndef P36_NO_GPU
+#include "hr04_pair.h"
+
+static unsigned hr04_dense_read(void) {
+    const char *path = getenv("HR04_DENSE_FILE");
+    if (!path || !*path) {
+        const char *opt=getenv("HR04_DENSE");
+        return opt && *opt>='1' && *opt<='6' && !opt[1] ? (unsigned)(*opt-'0') : 0;
+    }
+    FILE *f = fopen(path, "rb");
+    if (!f) return 0;
+    int mode = fgetc(f), ch = fgetc(f);
+    if (ch == '\r') ch = fgetc(f);
+    if (ch == '\n') ch = fgetc(f);
+    int valid = !ferror(f) && ch == EOF && mode >= '1' && mode <= '6';
+    fclose(f);
+    return valid ? (unsigned)(mode - '0') : 0u;
+}
+
+
+#endif
+
 static int p36_session_prefill_range(p36_session *s, const p36_tokens *prompt, int start,
                                      char *err, size_t errlen) {
     /* Report the actual frontier after reuse, restore or fallback. A fully
@@ -194,6 +218,13 @@ static int p36_session_prefill_range(p36_session *s, const p36_tokens *prompt, i
     const char *pf_env = getenv("P36_PREFILL_PROF");
     const bool pf_prof = pf_env && pf_env[0] && p36_engine_uses_vulkan_runtime(s->engine) &&
                          prompt->len - start >= atoi(pf_env);
+    const unsigned dense_mode = !s->vision_state && !s->rope_delta &&
+        g_p36_shape.variant == P36_VARIANT_QWEN4EXP ? hr04_dense_read() : 0u;
+    hr04_pair pair = { .mode = hr04_prefill_mode() };
+    hr04_lookahead look = {0};
+    if (prompt->len-start >= 1024 && !s->vision_state && !s->rope_delta &&
+        p36_engine_uses_vulkan_runtime(s->engine) && g_p36_shape.variant == P36_VARIANT_QWEN4EXP &&
+        hr04_ple_enabled()) look.prompt = prompt;
     const uint32_t pf_chunk = p36_session_prefill_chunk_file();
     const bool ple_ahead = g_p36_shape.variant == P36_VARIANT_QWEN4EXP &&
                            p36_engine_uses_vulkan_runtime(s->engine) && p36_gpu_pf2k_on('p');
@@ -220,6 +251,10 @@ static int p36_session_prefill_range(p36_session *s, const p36_tokens *prompt, i
     while (i < prompt->len) {
         if (s->cancel && s->cancel(s->cancel_ud)) {
             if (err && errlen) snprintf(err, errlen, "interrupted");
+#ifndef P36_NO_GPU
+            hr04_ple_finish(&look);
+            hr04_release(&pair);
+#endif
             return P36_SESSION_SYNC_INTERRUPTED;
         }
         int n = prompt->len - i;
@@ -228,6 +263,8 @@ static int p36_session_prefill_range(p36_session *s, const p36_tokens *prompt, i
 #ifndef P36_NO_GPU
         if (p36_engine_uses_vulkan_runtime(s->engine)) {
             p36_vulkan_runtime *rt = (p36_vulkan_runtime *)s->runtime;
+            if (rt && hr04_chunk(&pair, s, i, n, pf_chunk)) ++pair.pairs;
+            else hr04_release(&pair);
             if (rt && n > (int)rt->prefill_cap) n = (int)rt->prefill_cap;
             if (pf_chunk && n > (int)pf_chunk) n = (int)pf_chunk;
         } else
@@ -239,13 +276,17 @@ static int p36_session_prefill_range(p36_session *s, const p36_tokens *prompt, i
         if (!p36_session_reserve_kv(s, (uint32_t)(i + n),
                                     (uint32_t)s->checkpoint.len)) {
             if (err && errlen) snprintf(err, errlen, "failed to grow KV cache");
+#ifndef P36_NO_GPU
+            hr04_ple_finish(&look);
+            hr04_release(&pair);
+#endif
             return 1;
         }
         compute_logits = (i + n) == prompt->len;
 #ifndef P36_NO_GPU
         /* HR_ANCHOR: state at the start of the last chunk of a longer prefill (covers a changed last message) */
         if (compute_logits && i > start && i == s->checkpoint.len) p36_hr_anchor_take(s, false);
-        if (ple_ahead) {
+        if (ple_ahead && !look.prompt) {
             /* rows of this chunk are asked for by the PLE layer itself; hint the following ones */
             int want = i + n + ple_ahead_tok;
             if (want > prompt->len) want = prompt->len;
@@ -256,8 +297,13 @@ static int p36_session_prefill_range(p36_session *s, const p36_tokens *prompt, i
             }
         }
         if (p36_engine_uses_vulkan_runtime(s->engine)) {
+            p36_vulkan_runtime *vrt = (p36_vulkan_runtime *)s->runtime;
+            if (look.prompt && vrt) vrt->hr04_ple = &look;
+            hr04_dense_set(dense_mode);
             ok = p36_forward_tokens_vulkan(s, prompt->v + i, (uint32_t)n,
                                            (uint32_t)i, compute_logits);
+            hr04_dense_set(0u);
+            if (look.prompt && vrt) vrt->hr04_ple = NULL;
         } else
 #endif
         {
@@ -271,6 +317,10 @@ static int p36_session_prefill_range(p36_session *s, const p36_tokens *prompt, i
             if (err && errlen) snprintf(err, errlen, "%s prefill failed at token %d",
                                          p36_backend_name(s->engine->backend), i);
             s->checkpoint_valid = false;
+#ifndef P36_NO_GPU
+            hr04_ple_finish(&look);
+            hr04_release(&pair);
+#endif
             return 1;
         }
         for (int j = 0; j < n; j++) p36_tokens_push(&s->checkpoint, prompt->v[i + j]);
@@ -280,6 +330,8 @@ static int p36_session_prefill_range(p36_session *s, const p36_tokens *prompt, i
         if (s->display_progress) s->display_progress(s->display_progress_ud, "prefill_chunk", i, prompt->len);
     }
 #ifndef P36_NO_GPU
+    hr04_ple_finish(&look);
+    hr04_release(&pair);
     if (pf_prof) {
         char label[96];
         p36_gpu_synchronize();
@@ -362,6 +414,143 @@ typedef struct {
 } p36_hr_anchor;
 static p36_hr_anchor g_hr_anchor[P36_HR_ANCHOR_MAX];
 
+/* The compact profile has 1024 cold slots per layer. Store no KV bytes.
+ * Slots in a released MTP layer are ignored. A new MTP session resets gen. */
+typedef struct {
+    uint32_t used, hand, stamp;
+    uint32_t blk[1024], age[1024];
+} hr_rw_layer;
+typedef struct {
+    uint32_t gen, layers, lo, head, hi, persisted;
+    hr_rw_layer layer[HRT_LAYERS];
+} hr_rw_anchor;
+static hr_rw_anchor hr_rw_saved[P36_HR_ANCHOR_MAX];
+
+static void hr_rw_save(p36_hr_anchor *a) {
+    hr_rw_anchor *z = &hr_rw_saved[a - g_hr_anchor];
+    z->gen = 0;
+    const char *opt = getenv("HR_ANCHOR_TIER");
+    if (!opt || strcmp(opt, "1") || hrt.state != 2 || !hrt.n_layers ||
+        hrt.C != 1024 || hrt.R != 3072 || !hrt.sync_pf || hrt.failed) return;
+    /* A synchronous prefill leaves no pending wishlist. Never pretend that
+     * an asynchronous tail is a synchronous starting point. */
+    pthread_mutex_lock(&hrt.mu);
+    bool busy = hrt.inflight || hrt.done;
+    pthread_mutex_unlock(&hrt.mu);
+    if (busy) return;
+    for (uint32_t li = 0; li < hrt.n_layers; li++) {
+        const hrt_layer *l = &hrt.L[li];
+        if (l->want_rows || l->tab_dirty) return;
+        hr_rw_layer *v = &z->layer[li];
+        v->used = l->n_used;
+        v->hand = l->hand;
+        v->stamp = l->stamp;
+        memcpy(v->blk, l->slot_blk, sizeof(v->blk));
+        memcpy(v->age, l->slot_stamp, sizeof(v->age));
+    }
+    z->layers = hrt.n_layers;
+    z->lo = hrt.ring_lo;
+    z->head = hrt.head_lo;
+    z->hi = hrt.ring_hi;
+    z->persisted = hrt.persist_hi;
+    z->gen = hrt.gen;
+}
+
+static bool hr_rw_safe(const p36_hr_anchor *a) {
+    /* qsa_tier_pick fills the non-core positions from the newest 512
+     * complete blocks via b % R without consulting the cold table. */
+    uint32_t floor = hrt.ring_lo > hrt.head_lo ? hrt.ring_lo : hrt.head_lo;
+    if (!floor) return true;
+    const uint32_t cur = (uint32_t)a->pos / 4u;
+    if (cur < floor) return false; /* partial block cannot be restored */
+    const hr_rw_anchor *z = &hr_rw_saved[a - g_hr_anchor];
+    if (z->gen && z->gen == hrt.gen && z->layers >= hrt.n_layers) {
+        floor = z->lo;
+        if (hrt.n_layers > hrt.n_main && z->head > floor) floor = z->head;
+    }
+    return !floor || cur >= floor + 512u;
+}
+
+/* fd_w is opened O_RDWR on the very same inode. Use buffered reads here:
+ * rollback is rare, a just-persisted page may still be in the page cache. */
+static bool hr_rw_load(uint32_t li, uint32_t b, uint32_t slot, uint8_t *k,
+                       uint8_t *v, const p36_vulkan_full_attn_cache *c) {
+    if (b >= hrt.persist_hi || b >= hrt.max_blocks || 4ull * (slot + 1u) > c->cap)
+        return false;
+    const off_t off = ((off_t)li * hrt.max_blocks + b) * HRT_PAGE;
+    ssize_t got;
+    do { got = pread(hrt.fd_w, hrt.iobuf, HRT_PAGE, off); } while (got < 0 && errno == EINTR);
+    if (got != HRT_PAGE) return false;
+    const uint32_t kb = 4u * c->k_row_bytes, vb = 4u * c->v_row_bytes;
+    if (kb + vb > HRT_PAGE) return false;
+    memcpy(k + (size_t)slot * kb, hrt.iobuf, kb);
+    memcpy(v + (size_t)slot * vb, hrt.iobuf + kb, vb);
+    return true;
+}
+
+static bool hr_rw_restore(p36_vulkan_runtime *rt, const p36_hr_anchor *a) {
+    const hr_rw_anchor *z = &hr_rw_saved[a - g_hr_anchor];
+    if (!z->gen || (!hrt.ring_lo && !hrt.head_lo)) return true;
+    if (z->gen != hrt.gen || z->layers < hrt.n_layers || hrt.failed ||
+        z->persisted > hrt.persist_hi || !p36_gpu_synchronize()) return false;
+    const double t0 = hrt_now_ms();
+    /* Drain old decode reads, discarding the old branch's unconsumed pages.
+     * Workers only read into private buffers. No read can complete after this. */
+    pthread_mutex_lock(&hrt.mu);
+    while (hrt.inflight) pthread_cond_wait(&hrt.cv_done, &hrt.mu);
+    hrt_job *j = hrt.done;
+    hrt.done = NULL;
+    pthread_mutex_unlock(&hrt.mu);
+    while (j) { hrt_job *next = j->next; free(j->page); free(j); j = next; }
+    uint32_t rings = 0, cold = 0;
+    for (uint32_t li = 0; li < hrt.n_layers; li++) {
+        hrt_layer *l = &hrt.L[li];
+        const hr_rw_layer *snap = &z->layer[li];
+        const uint32_t lo = li < hrt.n_main ? z->lo : z->head;
+        const uint32_t old = hrt_lo(li);
+        if (old < lo || old > hrt.persist_hi || old > (uint32_t)a->pos / 4u) return false;
+        const p36_vulkan_full_attn_cache *c = hrt_cache(rt, li);
+        uint8_t *k = p36_gpu_tensor_contents_named(c->k, "submit_wait_tensor_write");
+        uint8_t *v = p36_gpu_tensor_contents_named(c->v, "submit_wait_tensor_write");
+        if (!k || !v) return false;
+        for (uint32_t b = lo; b < old; b++) {
+            if (!hr_rw_load(li, b, b % hrt.R, k, v, c)) return false;
+            ++rings;
+        }
+        memset(l->pend, 0, (size_t)hrt.max_blocks * sizeof(uint32_t));
+        memset(l->tab, 0xff, (size_t)hrt.max_blocks * sizeof(uint32_t));
+        for (uint32_t slot = 0; slot < snap->used; slot++) {
+            const uint32_t b = snap->blk[slot];
+            if (b == HRT_NONE) continue;
+            if (b >= lo) return false;
+            if (b != l->slot_blk[slot]) {
+                if (!hr_rw_load(li, b, hrt.R + slot, k, v, c)) return false;
+                ++cold;
+            }
+            l->tab[b] = hrt.R + slot;
+        }
+        memcpy(l->slot_blk, snap->blk, sizeof(snap->blk));
+        memcpy(l->slot_stamp, snap->age, sizeof(snap->age));
+        l->n_used = snap->used;
+        l->hand = snap->hand;
+        l->stamp = snap->stamp;
+        l->want_rows = 0;
+        l->n_dirty = 0;
+        l->tab_dirty = false;
+        if (!p36_gpu_tensor_write(l->g_tab, 0, l->tab, (uint64_t)hrt.max_blocks * sizeof(uint32_t)))
+            return false;
+    }
+    fprintf(stderr, "HR_ANCHOR_TIER pos=%d ring=%u->%u head=%u->%u hi=%u->%u persisted=%u->%u ring_pages=%u cold_pages=%u ms=%.2f\n",
+            a->pos, hrt.ring_lo, z->lo, hrt.head_lo, hrt.n_layers > hrt.n_main ? z->head : 0u,
+            hrt.ring_hi, z->hi, hrt.persist_hi, z->persisted, rings, cold, hrt_now_ms() - t0);
+    hrt.ring_lo = z->lo;
+    hrt.head_lo = hrt.n_layers > hrt.n_main ? z->head : 0u;
+    hrt.ring_hi = z->hi;
+    hrt.persist_hi = z->persisted;
+    return true;
+}
+
+
 static int p36_hr_anchor_count(void) {
     static int n = -1;
     if (n < 0) {
@@ -388,13 +577,14 @@ static size_t p36_hr_anchor_walk(p36_vulkan_runtime *rt, uint8_t *buf, int mode)
         list[n] = rt->recurrent[il].conv; bytes[n++] = p36_vulkan_recurrent_conv_bytes();
         list[n] = rt->recurrent[il].state; bytes[n++] = p36_gpu_tensor_bytes(rt->recurrent[il].state);
     }
-    if (rt->qsa_kraw_tail[P36_N_LAYER]) { list[n] = rt->qsa_kraw_tail[P36_N_LAYER]; bytes[n++] = 4u * 128u * sizeof(float); }
+    if (rt->qsa_kraw_tail[P36_N_LAYER] || rt->hrdyn04_blocks) { list[n] = rt->qsa_kraw_tail[P36_N_LAYER]; bytes[n++] = 4u * 128u * sizeof(float); }
     if (rt->q4_ple_state) { list[n] = rt->q4_ple_state; bytes[n++] = 9u * P36_Q4_HC * P36_N_EMBD * sizeof(float); }
     if (rt->last_h) { list[n] = rt->last_h; bytes[n++] = (uint64_t)P36_N_EMBD * sizeof(float); }
     if (rt->last_h_raw) { list[n] = rt->last_h_raw; bytes[n++] = (uint64_t)P36_N_EMBD * sizeof(float); }
     if (rt->q4_last_h) { list[n] = rt->q4_last_h; bytes[n++] = (uint64_t)P36_Q4_HC * P36_N_EMBD * sizeof(float); }
     if (rt->logits) { list[n] = rt->logits; bytes[n++] = (uint64_t)P36_N_VOCAB * sizeof(float); }
     for (int i = 0; i < n; i++) {
+        if (!list[i]) { if (mode==1) memset(buf+off,0,bytes[i]); off+=bytes[i]; continue; }
         if (mode == 1 && !p36_gpu_tensor_read(list[i], 0, buf + off, bytes[i])) return 0;
         if (mode == 2 && !p36_gpu_tensor_write(list[i], 0, buf + off, bytes[i])) return 0;
         off += (size_t)bytes[i];
@@ -454,6 +644,7 @@ static void p36_hr_anchor_take(p36_session *s, bool has_logits) {
     a->valid = false;
     if (!a->buf) return;
     if (p36_hr_anchor_walk(rt, a->buf, 1) != need) return;
+    hr_rw_save(a);
     a->valid = true; a->has_logits = has_logits; a->pos = s->checkpoint.len; a->owner = s;
     if (getenv("HR_ANCHOR_LOG")) fprintf(stderr, "p36: anchor take pos=%d logits=%d bytes=%zu\n", a->pos, (int)has_logits, need);
 }
@@ -471,11 +662,16 @@ static bool p36_hr_anchor_restore_for(p36_session *s, int max_pos, int need_len)
          * test (cause not found yet), so that combination is not used. */
         if (a->has_logits ? a->pos != need_len : a->pos >= need_len) continue;
         /* The anchor stores frontier state, not the partial KV block. */
-        if ((uint32_t)a->pos / 4u < hrt.ring_lo || (uint32_t)a->pos / 4u < hrt.head_lo) continue;
+        if (!hr_rw_safe(a)) continue;
         if (!best || a->pos > best->pos) best = a;
     }
     if (!best) return false;
     p36_vulkan_runtime *rt = (p36_vulkan_runtime *)s->runtime;
+    if (rt && !hr_rw_restore(rt, best)) {
+        fprintf(stderr, "HR_ANCHOR_TIER replay unavailable; rebuilding prompt\n");
+        p36_session_invalidate(s);
+        return false;
+    }
     if (!rt || p36_hr_anchor_walk(rt, best->buf, 2) == 0) { p36_hr_anchor_drop(s); return false; }
     for (int i = 0; i < P36_HR_ANCHOR_MAX; i++)
         if (g_hr_anchor[i].owner == s && g_hr_anchor[i].pos > best->pos) g_hr_anchor[i].valid = false;

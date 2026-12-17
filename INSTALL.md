@@ -1,4 +1,4 @@
-# Run HOT ROD v1.3.0 on an AMD BC-250
+# Run HOT ROD v1.4.0 on an AMD BC-250
 
 Use this guide for **HOTROD-CODER v2 Large (BCQ)** on Linux. It starts one server on the loopback interface. The engine is built from source. The model and optional image projector are separate downloads.
 
@@ -20,8 +20,8 @@ Check that the AMD GPU appears through RADV before continuing.
 ## 2. Build alongside the previous version
 
 ~~~bash
-git clone --branch v1.3.0 --single-branch https://github.com/ronnyplayplace-bot/overlkd-hot-rod.git hotrod-1.3.0
-cd hotrod-1.3.0/engine
+git clone --branch v1.4.0 --single-branch https://github.com/ronnyplayplace-bot/overlkd-hot-rod.git hotrod-1.4.0
+cd hotrod-1.4.0/engine
 make -j2 p36-server p36_test GLSLC_OPT=glslc
 ./p36_test --qwen-tool-call-format --server
 test -x ./p36-server
@@ -68,21 +68,24 @@ TIER="$HOME/.cache/hotrod-kvtier"
 bash ../hotrod --model "$MODEL" --tier "$TIER" "${VISION[@]}"
 ~~~
 
-Use Ctrl+C and wait for exit before switching. In the same shell, select one of the following values and run the second command. The launcher clears inherited HR_ and P36_ tuning variables for the child process. It leaves board settings unchanged.
+Use Ctrl+C and wait for exit before switching. In the same shell, select one of the following values and run the second command. The launcher clears inherited HR_, HR04_ and P36_ tuning variables for the child process. It leaves board settings unchanged.
 
 ~~~bash
-CONTEXT=1M
+CONTEXT=128K
 bash ../hotrod --model "$MODEL" --tier "$TIER" --context "$CONTEXT" "${VISION[@]}"
 ~~~
 
-| Manual selection | Total text positions | Acceleration |
+| Profile | Total text positions | Acceleration |
 |---|---:|---|
-| 128K (default) | 131,072 | MTP draft 5, margin 1.0 |
+| auto (default) | 1,048,576 | Dynamic MTP |
+| 128K | 131,072 | MTP draft 5, margin 1.0 |
 | 256K | 262,144 | Target model only |
 | 512K | 524,288 | Target model only |
 | 1M | 1,048,576 | Target model only |
 
-All four use the same Large weights, Q8 keys, Q4 values, 512-token prefill chunks and NVMe attention tier. The three longer profiles use the tested reserve configuration. It switches off MTP, lookup and copyrun before allocation. No automatic switching. The engine attends to a selected subset of older positions. A large window does not guarantee exact recall.
+All five use the same Large weights, Q8 keys, Q4 values, 512-token prefill chunks and NVMe attention tier. The three longer manual profiles use the tested reserve configuration. It switches off MTP, lookup and copyrun before allocation. The engine attends to a selected subset of older positions. A large window does not guarantee exact recall.
+
+In **Auto**, the server advertises the full text limit immediately. The sparse attention index grows in 128K steps. At request boundaries the engine estimates growth and aims to keep 800 MiB available. Under pressure it releases MTP weights and working buffers. A fresh prefix can reload them if memory permits, with 48 MiB of hysteresis. This is a forecast, not a guaranteed minimum. Switching depends on memory and request size, so there is no fixed cutoff. Use one conversation at a time for best prefix reuse.
 
 ## 5. Check from a second terminal
 
@@ -125,10 +128,10 @@ For coding with thinking enabled, replace the disabled setting with `"thinking":
 
 - **Text** shares the selected capacity with thinking and output. **Requests containing images** share 65,536 positions across history, images, thinking and output. Up to four PNG/JPEG images, 4,194,304 decoded pixels and 896 merged visual tokens per image. Crop large images and avoid extremely thin strips. Multimodal generation runs without speculative decoding.
 - For HTTP 400, read the error, shorten the history or crop the screenshot and retry. A new conversation starts a new history. Client timeouts or compaction thresholds may be lower than the server's limits.
-- If memory protection stops startup, inspect available memory, VRAM and other users of the board. Leave the limits intact. One monitored start on our test board exceeded the VRAM threshold. A later start with identical files succeeded.
+- If memory protection stops startup, inspect available memory, VRAM and other users of the board. Leave the limits intact. In a previous release check, one monitored start on our board exceeded the VRAM threshold. A later start with identical files succeeded.
 - To revert, stop this foreground process with Ctrl+C, wait for it to exit, open a fresh terminal in the old engine directory and restore the old launch command. Check `/v1/models` and send a text request. No model conversion is needed.
 
-To return to fast mode, restart without `--context`, check `n_ctx=131072`, look for `BCQ MTP loaded` and repeat the READY request. For the [original smaller v2](https://huggingface.co/overlkd/HOTROD-CODER-v2-BCQ), use its [matching v1.2.0 guide](https://github.com/ronnyplayplace-bot/overlkd-hot-rod/blob/v1.2.0/INSTALL.md).
+To return to the previous fixed default, restart with `--context 128K`, check `n_ctx=131072`, look for `BCQ MTP loaded` and repeat the READY request. For the [original smaller v2](https://huggingface.co/overlkd/HOTROD-CODER-v2-BCQ), use its [matching v1.2.0 guide](https://github.com/ronnyplayplace-bot/overlkd-hot-rod/blob/v1.2.0/INSTALL.md).
 
 ## Pi and source lookup
 
@@ -136,23 +139,37 @@ Follow the [Pi client guide](client/README.md) to enable local source quotations
 
 ## Measurements
 
-These are checkpoints in **one growing Pi High session** on the BC-250 using the Large 1M profile, with the local index and no MTP. Each row describes a growth step inside that profile. Rates are tokens per second for fresh prefill and generation.
+One 16 GB AMD BC-250, CachyOS, RADV, v2 Large. The long test used the Studio Pi integration on Windows, High thinking and an indexed conversation. The portable client shares the index, plan recognition and projection logic. It uses standard Pi tools and a separate local bridge. The portable client and the Studio integration have different tool sets.
 
-| Input positions | Reused | Prefill | Decode |
-|---:|---:|---:|---:|
-| 133,995 | 0 | 818.0 | 74.5 |
-| 264,860 | 143,311 | 635.5 | 63.7 |
-| 527,071 | 269,260 | 433.4 | 51.5 |
-| 1,027,824 | 531,952 | 240.0 | 37.1 |
+### Growing conversation
 
-The last growth step added 495,872 fresh positions in a task taking 34 min 59 s. Follow-ups took 24.9 and 16.5 s. The session reached 1,031,810 input plus 429 output positions. It covered 23,750 structured records. The index quoted all 109 required lines. Twelve task checks passed after resuming one early tool error. This measures assisted retrieval in a warm session. Cold 1M input, general coding reliability and images alongside a million positions are unverified.
+Each row shows the first request at a checkpoint in one continuous Auto session. Rates use server timings for fresh input and generated tokens. The first request includes the system instructions and tools, so checkpoint labels are approximate. The numbered manual profiles have hard limits.
 
-A separate short coding run with 128K MTP reached 144.2 tokens/s. Short code in the 1M configuration reached 84.7 tokens/s. Workloads differed. Neither rate predicts sustained throughput near the context limit.
+| Checkpoint | Input | Cached | Fresh prefill (tokens/s) | Decode (tokens/s) |
+|---|---:|---:|---:|---:|
+| 128K | 134,050 | 0 | 809.61 | 153.17 |
+| 256K | 264,928 | 147,849 | 652.69 | 121.60 |
+| 512K | 527,145 | 272,997 | 439.14 | 120.24 |
+| 1M | 1,027,925 | 535,548 | 244.39 | 37.31 |
 
-The image test read a marker with 65,034 fresh positions and rejected 65,965. In a separate session after 72,884 text positions, temporary screenshots worked and rebuilding text took about 85–100 s. Allow extra time after switching back. The long tests used the Studio Pi integration. The portable client includes the source index and screenshot attachments.
+At each checkpoint Pi read a tariff file, wrote a calculation and answered two retrieval questions without further tools. All 12 checks and 32 calculation cases passed. The last response ended at 1,036,392 positions without a summary. The 20 requests took **54 min 41 s** in total. The final growth step alone added 492,377 input positions in about 33.6 minutes of prefill.
 
-## Installation check
+At 535,548 cached positions the engine released 166 MTP tensors and scratch buffers in 1.04 seconds. Available memory rose from 848 to 1,219 MiB. The checksum of the audited 400,975,856 bytes of target state was unchanged. Starting a new short task reloaded MTP in 2.71 seconds.
 
-We built the release source on CachyOS with existing drivers, build dependencies and verified model files. The engine's server and tool tests passed. All 391 compiled shaders matched the reference installation. We started the default, 256K, 512K, 1M and explicit 128K profiles in order. Each reported the requested capacity and answered READY. Both the default and 1M read the test image correctly and returned to text. The 128K restart loaded MTP again. These short startup checks verify profile selection and rollback. They do not measure throughput at each individual limit.
+### Scope
 
-We also ran Pi 1.9.1 on Windows through a loopback SSH tunnel to the clean 1M server. Pi answered ORCHID, read 8427 from a PNG and recalled ORCHID on the next text turn after resuming. This short test checks the portable client path. It does not repeat the full long-session measurement.
+The workload measures retrieval with local source quotations. Earlier positions can be selected sparsely and quoted lines consume additional space. A cold million-token request, reliable unaided recall of arbitrary details, and a screenshot alongside a million positions are outside this result. A different prefix can require a full prefill. Asynchronous paging can change generated continuations even with identical inputs.
+
+In separate short runs, Auto produced 164.08 tokens/s on six fresh 400-token coding tasks. At 128K, paired verification kernels improved 163.85 to 171.03 tokens/s with the same output hashes on 12 pairs. Auto fresh prefill at 2K, 8K and 32K measured 1,129, 1,004 and 863 tokens/s. These are workload-specific rates. The targets of 250–300 tokens/s on fresh code and 2,000 tokens/s on prefill remain unmet.
+
+The earlier two-screenshot coding test reused 72,704 and 74,240 positions on subsequent text requests. Their prefill took 2.18 and 1.88 seconds respectively after an 83-second initial text prefill. Matching history matters. Cache misses and startup can be much slower.
+
+### Vision and memory
+
+In the final run, Pi corrected a CSS grid placement using two screenshots after a 72,886-position text request, then recalled the prior task. A separate 65,034-position image request recovered both the text marker and screenshot heading. A follow-up reused 65,051 positions. The server rejected a 65,965-position request with HTTP 400. The combined limit stays at 65,536 including the response.
+
+The monitored Auto window including code and image checks reached 55 °C and a low of 812 MiB available system memory. No OOM kills occurred. The Studio test harness had an external 600 MiB / 85 °C stop condition. The public launcher does not install that harness. Keep OS and hardware protections active.
+
+### Installation and rollback check
+
+We rebuilt the published engine sources on CachyOS. The server binary and all 418 compiled shaders matched the long-run build byte for byte. The server and tool-call format tests passed. The launcher reported 1,048,576 positions in Auto. Pi 1.9.1 on Windows used the portable bridge over a loopback SSH tunnel, read 8427 from a PNG and recalled the earlier word ORCHID on the next text turn. Restarting with `--context 128K` reported 131,072 positions, loaded MTP and answered READY. The 256K, 512K and 1M manual settings retain the v1.3.0 arguments and were checked by dry run.

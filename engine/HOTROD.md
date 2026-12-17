@@ -11,6 +11,10 @@ The Git history shows the exact split: the first engine commit is the unchanged
 upstream subset, followed by the vendored Vulkan headers, the HOT ROD kernels
 and the HOT ROD runtime.
 
+## v1.4.0
+
+The [launcher](../hotrod) enables HR_DYNAMIC_MTP in Auto. The sparse attention index grows in chunks. At a request boundary the engine estimates remaining memory, frees draft weights and scratch space if needed, and preserves the target model's state. HR_ANCHOR_TIER and HR04_IMAGE_CACHE support prefix restoration. The [guide](../INSTALL.md) covers capacity, measurements and rollback.
+
 ## v1.3.0
 
 Use the [launcher](../hotrod) for v2 Large. The 128K default enables MTP. The three longer settings enable HR_RESERVE_NO_MTP, HR_KVTIER_REFILL and HR_KVTIER_COMPACT_WANT. The [guide](../INSTALL.md) lists the manual limits and results. The historical configurations below belong to earlier releases.

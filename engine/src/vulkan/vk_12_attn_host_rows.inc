@@ -1,3 +1,4 @@
+static __thread unsigned hr04_wide_tile;
 static void p36_vk_attn_host_rows(void *opaque, uint64_t row0, uint64_t row1) {
     p36_vk_attn_host_ctx *ctx = (p36_vk_attn_host_ctx *)opaque;
 
@@ -98,7 +99,10 @@ int p36_gpu_attn_decode_tensor(p36_gpu_tensor *out,
          * kernels below: the prefill tile costs ~4x a decode row there, and
          * the decode path gives each row exactly its one-token result.
          * P36_VK_ATTN_ROWS_DECODE=0 restores the tile. */
-        bool rows_decode = n_tok <= 4u && !p36_vk_attn_bidir &&
+        /* QSA uses dense attention through position 2047. The GQA prefill
+         * tile groups keys differently from the one-token verifier. */
+        const bool decode_window = n_tok <= 4u || (hr04_wide_tile && n_tok <= 8u);
+        bool rows_decode = decode_window && !p36_vk_attn_bidir &&
                            p36_vk_env_default_on("P36_VK_ATTN_ROWS_DECODE");
         if (n_tok >= 2u && !rows_decode && n_head / n_head_kv <= 8u &&
             p36_vk_use_attn_qtile()) {
@@ -212,7 +216,7 @@ int p36_gpu_attn_decode_tensor(p36_gpu_tensor *out,
          * partials are per 1024/STREAMS-key span, folded by attn_combine. */
         uint32_t fa_ratio = n_head / n_head_kv;
         uint32_t fa_min = p36_vk_attn_decode_fa_min();
-        if (fa_min != 0u && kv_max >= fa_min && n_tok <= 4u && !p36_vk_attn_bidir &&
+        if (fa_min != 0u && kv_max >= fa_min && decode_window && !p36_vk_attn_bidir &&
             head_dim == 256u && (fa_ratio == 8u || fa_ratio == 6u) &&
             k_cache_type == 1u && v_cache_type == 2u && p36_vk_have_subgroups(true)) {
             uint32_t fa_group = P36_VK_ATTN_DECODE_FA_GROUP;

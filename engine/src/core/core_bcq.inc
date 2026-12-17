@@ -1608,7 +1608,7 @@ static const uint32_t hr_arena[40]={1776074752,0,0,0,0,0,1713324032,0,0,0,0,0,20
             plan[n_plan++] = 256u * 8u * 4u;
             total_gpu_bytes += hr_bytes + 8192u;
         }
-        if (has_mtp_file) {
+        if (has_mtp_file && !hrdyn04_enabled()) {
             uint64_t mtp_group = 0;
             for (uint32_t i = 0; i < mtp_st.n_entries; i++) {
                 const bcq_st_entry *se = &mtp_st.entries[i];
@@ -1857,6 +1857,8 @@ static const uint32_t hr_arena[40]={1776074752,0,0,0,0,0,1713324032,0,0,0,0,0,20
         /* Upload optional Qwen4 BCQ MTP companion pack into VRAM */
         if (has_mtp_file) {
             uint64_t mtp_gpu_bytes = 0;
+            if (hrdyn04_enabled() && !hrdyn04_begin(mtp_st.map, mtp_st.file_size))
+                p36_die("HR_DYNAMIC MTP allocation failed");
             p36_layer_weights *ml = &q->mtp_layer;
             p36_qwen4_layer *mql = &q->layer[P36_N_LAYER];
 
@@ -1935,6 +1937,10 @@ static const uint32_t hr_arena[40]={1776074752,0,0,0,0,0,1713324032,0,0,0,0,0,20
             }
             mtp_gpu_bytes += bbytes + ebytes + sizeof(mtp_signs);
             total_gpu_bytes += mtp_gpu_bytes;
+            if (hrdyn04_enabled()) {
+                hrdyn04_end();
+                mtp_st.map = NULL; /* retained by Vulkan until BCQ reset */
+            }
             bcq_st_close(&mtp_st, true);
             q->mtp_bcq_ready = true;
             e->mtp_ready = true;

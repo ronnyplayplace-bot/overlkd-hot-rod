@@ -3,12 +3,13 @@
 set -euo pipefail
 umask 077
 usage() {
-  echo "Usage: bash hotrod --model DIR --tier DIR [--context 128K|256K|512K|1M] [--vision FILE] [--port 8080]"
+  echo "Usage: bash hotrod --model DIR --tier DIR [--context auto|128K|256K|512K|1M] [--vision FILE] [--port 8080]"
 }
-context=128K port=8080 model= tier= vision=
+context=AUTO port=8080 model= tier= vision=
 while (($#)); do
+  if [[ $1 == --help || $1 == -h ]]; then usage; exit 0; fi
+  (($# >= 2)) || { usage >&2; exit 2; }
   case "$1" in
-    --help|-h) usage; exit 0 ;;
     --context) context=${2^^} ;;
     --port) port=$2 ;;
     --tier) tier=$2 ;;
@@ -22,7 +23,7 @@ case "$context" in
   128K) ctx=131072 ;;
   256K) ctx=262144 ;;
   512K) ctx=524288 ;;
-  1M) ctx=1048576 ;;
+  AUTO|1M) ctx=1048576 ;;
   *) usage >&2; exit 2 ;;
 esac
 [[ -f "$model/bcq.json" && -f "$model/mtp.safetensors" && -n "$tier" && $port =~ ^[1-9][0-9]{0,4}$ && $port -le 65535 ]] || { usage >&2; exit 2; }
@@ -32,7 +33,7 @@ mkdir -p -m 700 -- "$tier"
 [[ -O "$tier" && -w "$tier" && $(stat -Lc %a -- "$tier") == 700 ]] || { echo 'Use a writable private tier directory (mode 700)' >&2; exit 2; }
 read -r blocks size < <(stat -f -c '%a %S' -- "$tier")
 ((blocks * size > 24 * 1024**3)) || { echo 'Keep over 24 GiB free on the NVMe tier' >&2; exit 2; }
-for key in ${!HR_@} ${!P36_@}; do unset "$key"; done
+for key in "${!HR_@}" "${!HR04_@}" "${!P36_@}"; do unset "$key"; done
 export P36_SHADER_DIR="$root" P36_BCQ_FIT=1 P36_BCQ_FIXED_KV=0
 export HR_BCQ_BLOCK_MIB=512 HR_VISION_STREAM=1 HR_COPYRUN=1 HR_COPYRUN_HEADG=16
 export HR_KVTIER=3072,1024,64,128,1 HR_KVTIER_DIR="$tier" HR_ANCHOR=1
@@ -40,7 +41,13 @@ export HR_PLE_PREFETCH=3 HR_KICK=1 HR_Q8R_RN=8 HR_COMPACT_KV=1
 export HR_KVTIER_DEFER=1 HR_VISION_TIER=1 HR_VISION_CONTEXT=65536 HR_MIN_REPLY=1024
 export MALLOC_ARENA_MAX=2 MALLOC_TRIM_THRESHOLD_=131072
 mode=MTP
-if [[ $context != 128K ]]; then
+if [[ $context == AUTO ]]; then
+  export HR_KVTIER_REFILL=1 HR_KVTIER_COMPACT_WANT=1 HR_KVTIER_LOG=1
+  export HR_DYNAMIC_MTP=1 HR_BCQ_BANKS=0 HR_DYNAMIC_AUDIT=1
+  export HR04_MODE=128 HR_VERIFY04=g HR_DENSE04=f HR04_DENSE=6
+  export HR04_PLE=1 HR04_IMAGE_CACHE=1 HR_ANCHOR_TIER=1
+  mode=dynamic-MTP
+elif [[ $context != 128K ]]; then
   export HR_KVTIER_REFILL=1 HR_KVTIER_COMPACT_WANT=1 HR_RESERVE_NO_MTP=1
   mode=target-only
 fi

@@ -364,7 +364,9 @@ int p36_gpu_init(void) {
     p36_vk.delta_net_cols_f16 = P36_VK_KERNEL("vulkan/delta_net_cols_f16.spv", 6, 16, (1u << 0) | (1u << 5));
     p36_vk.delta_net_decode = P36_VK_KERNEL("vulkan/delta_net_decode.spv", 6, 12, (1u << 0) | (1u << 5));
     p36_vk.delta_net_decode_reg = P36_VK_KERNEL("vulkan/delta_net_decode_reg.spv", 6, 12, (1u << 0) | (1u << 5));
+    p36_vk.delta_net_rod04 = P36_VK_KERNEL("vulkan/delta_net_rod04.spv", 7, 12, (1u << 0) | (1u << 5));
     p36_vk.delta_net_decode_reg_f16 = P36_VK_KERNEL("vulkan/delta_net_decode_reg_f16.spv", 6, 12, (1u << 0) | (1u << 5));
+    p36_vk.delta_net_decode_pair_f16 = P36_VK_KERNEL("vulkan/delta_net_decode_pair_f16.spv", 6, 12, (1u << 0) | (1u << 5));
     p36_vk.attn_scores = P36_VK_KERNEL("vulkan/attn_scores.spv", 3, 28, 1u << 2);
     p36_vk.attn_post = P36_VK_KERNEL("vulkan/attn_post.spv", 4, 28, (1u << 0) | (1u << 3));
     p36_vk.attn_reduce = P36_VK_KERNEL("vulkan/attn_reduce.spv", 4, 28, 1u << 3);

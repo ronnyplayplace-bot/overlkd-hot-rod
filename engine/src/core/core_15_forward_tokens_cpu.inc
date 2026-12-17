@@ -455,6 +455,23 @@ static bool p36_forward_ffn_vulkan_model(p36_vulkan_runtime *rt,
             p36_gpu_tensor_matmul_scaled(m, l->ffn_down_shexp, rt->ffn_shared_mid, rt->ffn_shared_out,
                                          P36_N_FF_SHARED, P36_N_EMBD, n_tok, 1.0f);
         if (!ok) return false;
+        if (n_tok>=256 && getenv("HR04_ROUTES")) {
+            const uint32_t *ids=p36_gpu_tensor_contents_named(rt->ffn_selected,"rod04_routes");
+            if(!ids || P36_N_EXPERT!=256) return false;
+            uint32_t cnt[256]={0}, padded=0,live=0,peak=0,tiles=0;
+            for(uint32_t r=0;r<n_tok*P36_N_EXPERT_USED;r++){
+                if(ids[r]>=256)return false;
+                cnt[ids[r]]++;
+            }
+            for(uint32_t e=0;e<256;e++){
+                if(cnt[e])live++;
+                if(cnt[e]>peak)peak=cnt[e];
+                padded+=(cnt[e]+15)&~15u;
+                tiles+=(cnt[e]+63)/64;
+            }
+            fprintf(stderr,"HR04_ROUTES layer=%u rows=%u real=%u padded=%u live=%u peak=%u tiles=%u\n",
+                il,n_tok,n_tok*P36_N_EXPERT_USED,padded,live,peak,tiles);
+        }
         /* For small batches (M < 16), fuse ffn_tail directly into bcq_moe_down_tail! */
         if (n_tok < 16u) {
             return p36_gpu_bcq_moe_tensor(out, inp, rt->ffn_selected, rt->ffn_weights,
@@ -850,7 +867,7 @@ static bool p36_forward_full_attn_vulkan_model(p36_vulkan_runtime *rt,
             fprintf(stderr, "HR_KVTIER: unsupported forward (needs the plain q8/q4 text path)\n");
             return false;
         }
-        if (!hrt.n_layers && !hrt_init(rt, rt->prefill_cap)) return false;
+        if (!hrt.n_layers && !hrt_init(rt, rt->hr_prefill_pair ? 512u : rt->prefill_cap)) return false;
         hr_tier = hrt.state == 2 && hrt.n_layers != 0;
     }
     if (hr_tier) {
@@ -968,6 +985,7 @@ static bool p36_forward_full_attn_vulkan_model(p36_vulkan_runtime *rt,
              * the tier costs nothing until the context outgrows the ring, then it takes over without a new prefill */
             const bool hr_sel = hr_tier && hrt_lo(hr_li) > 0u;
             if (hr_sel) {
+                if (rt->hr_prefill_pair && n_tok > 512u) return false;
                 hrt_layer_bind(hr_li, pos0, n_tok);
                 if ((n_tok > P36_MTP_MAX_DRAFT && hrt.sync_pf) || hrt.det) {
                     /* prefill chunk (or test switch): per score batch wish list -> fetch -> selection, scores once */
@@ -1355,6 +1373,11 @@ recurrent_update:
                 n_tok, log_ratio)) {
             return false;
         }
+
+    } else if (rt->qsa_split_verify && rt->rod04_split_snapshot) {
+        if (!p36_gpu_rod04_delta(cache->state, rt->spec_recurrent[il].state,
+                                 rt->recur_q, rt->recur_k, rt->recur_v, rt->recur_gb,
+                                 rt->recur_proj, P36_N_SSM_DT_RANK, n_tok)) return false;
     } else if (!p36_gpu_delta_net_decode_tensor(cache->state,
                                                 rt->recur_q,
                                                 rt->recur_k,
@@ -1363,7 +1386,7 @@ recurrent_update:
                                                 rt->recur_proj,
                                                 P36_N_SSM_DT_RANK,
                                                 P36_N_SSM_STATE,
-                                                n_tok)) {
+                                                n_tok, rt->hr_prefill_pair && n_tok == 1024u)) {
         return false;
     }
     if (e->quality && !p36_gpu_tensor_all_finite(rt->recur_proj, n_tok * P36_N_SSM_INNER)) {
@@ -1448,7 +1471,7 @@ static bool p36_qwen4_mix_vulkan_into(p36_engine *e, p36_vulkan_runtime *rt,
     const uint32_t hc_dim = P36_Q4_HC * P36_N_EMBD;
     const uint32_t ld = (uint32_t)down->dim[1];   /* 260 with inject, 256 head */
     rt->inp_q8_valid = false;
-    if (e->model.is_bcq && n_tok <= 4u && ld == 260u &&
+    if (e->model.is_bcq && (n_tok <= 4u || (n_tok <= 8u && rt->qsa_split_verify && rt->rod04_split_snapshot && rt->rod04_wide_tile)) && ld == 260u &&
         down->type == P36_TENSOR_BCQ_Q8R && up->type == P36_TENSOR_BCQ_Q8R) {
         return p36_gpu_qwen4_hc_norm_tensor(rt->q4_xn, x_in, e->model.map, e->model.size,
                                             norm_w->abs_offset, n_tok, P36_RMS_EPS) &&
@@ -1746,6 +1769,8 @@ static void p36_qwen4_ple_fetch_worker(void *vctx, uint64_t t0, uint64_t t1) {
     }
 }
 
+#include "hr04_ple.h"
+
 static bool p36_qwen4_ple_vulkan(p36_session *s, p36_vulkan_runtime *rt,
                                  const int *tokens, uint32_t n_tok, uint32_t pos0) {
     p36_engine *e = s->engine;
@@ -1754,45 +1779,49 @@ static bool p36_qwen4_ple_vulkan(p36_session *s, p36_vulkan_runtime *rt,
     const uint32_t e_dim = P36_Q4_PLE_HEADS * P36_Q4_PLE_DIM;
     p36_gpu_tensor *stage = rt->q4_e_stage[rt->q4_e_flip & 1u];
     rt->q4_e_flip ^= 1u;
-    float *emb = xmalloc((size_t)n_tok * e_dim * sizeof(float));
-    uint64_t *rows = xmalloc((size_t)n_tok * P36_Q4_PLE_HEADS * sizeof(uint64_t));
-    /* Each row is a random page of the 10.7 GiB mmap that memory pressure
-     * keeps evicting, so the fetch is disk-latency bound.  Hash every row
-     * first and ask for all the pages at once (async readahead, deep queue)
-     * instead of faulting them in one by one: decode 2.5 -> ~0.3 ms/token. */
-    const p36_tensor *tab = q->ple_table;
-    const uint64_t row_bytes = tab->bytes / tab->dim[1];
-    const uintptr_t page = (uintptr_t)sysconf(_SC_PAGESIZE);
-    for (uint32_t t = 0; t < n_tok; t++) {
-        p36_qwen4_ple_rows(s, tokens, t, pos0, rows + (uint64_t)t * P36_Q4_PLE_HEADS);
-        for (uint32_t h = 0; h < P36_Q4_PLE_HEADS; h++) {
-            uintptr_t a = (uintptr_t)(q->ple_model.map + tab->abs_offset +
-                                      rows[(uint64_t)t * P36_Q4_PLE_HEADS + h] * row_bytes);
-            uintptr_t a0 = a & ~(page - 1u);
-            if (n_tok <= 16u && (hr_ple_prefetch_on() & ~1) != 0 && (hr_ple_prefetch_on() == 2 || hr_ple_prefetch_on() == 4)) hr_touch_range(a, row_bytes);
-            else madvise((void *)a0, (a + row_bytes) - a0, MADV_WILLNEED);
+    float *emb = hr04_ple_take(rt->hr04_ple, s, tokens, pos0, n_tok);
+    if (!emb) {
+        emb = xmalloc((size_t)n_tok * e_dim * sizeof(float));
+        uint64_t *rows = xmalloc((size_t)n_tok * P36_Q4_PLE_HEADS * sizeof(uint64_t));
+        /* Each row is a random page of the 10.7 GiB mmap that memory pressure
+         * keeps evicting, so the fetch is disk-latency bound.  Hash every row
+         * first and ask for all the pages at once (async readahead, deep queue)
+         * instead of faulting them in one by one: decode 2.5 -> ~0.3 ms/token. */
+        const p36_tensor *tab = q->ple_table;
+        const uint64_t row_bytes = tab->bytes / tab->dim[1];
+        const uintptr_t page = (uintptr_t)sysconf(_SC_PAGESIZE);
+        for (uint32_t t = 0; t < n_tok; t++) {
+            p36_qwen4_ple_rows(s, tokens, t, pos0, rows + (uint64_t)t * P36_Q4_PLE_HEADS);
+            for (uint32_t h = 0; h < P36_Q4_PLE_HEADS; h++) {
+                uintptr_t a = (uintptr_t)(q->ple_model.map + tab->abs_offset +
+                                          rows[(uint64_t)t * P36_Q4_PLE_HEADS + h] * row_bytes);
+                uintptr_t a0 = a & ~(page - 1u);
+                if (n_tok <= 16u && (hr_ple_prefetch_on() & ~1) != 0 && (hr_ple_prefetch_on() == 2 || hr_ple_prefetch_on() == 4)) hr_touch_range(a, row_bytes);
+                else madvise((void *)a0, (a + row_bytes) - a0, MADV_WILLNEED);
+            }
         }
+        static int hr_prof = -1;
+        static FILE *hr_trace;
+        if (hr_prof < 0) {
+            const char *pe = getenv("HR_CYCPROF"), *tr = getenv("HR_PLE_TRACE");
+            hr_prof = pe && pe[0] == '2';
+            if (tr && tr[0]) hr_trace = fopen(tr, "ab");
+        }
+        if (hr_trace && n_tok <= 16u) fwrite(rows, sizeof(uint64_t), (size_t)n_tok * P36_Q4_PLE_HEADS, hr_trace);
+        {
+            const int hr_m = n_tok <= 16u ? hr_ple_prefetch_on() : 0;
+            if (hr_m == 1 || hr_m == 2 || (n_tok <= 16u && hr_kick_on())) (void)p36_gpu_kick();   /* layer 0 runs during the fetch */
+        }
+        const double hr_t1 = hr_prof ? p36_now_sec() : 0.0;
+        p36_qwen4_ple_fetch_ctx fctx = { rows, emb };
+        p36_parallel_for_rows(n_tok, 8, e->n_threads, p36_qwen4_ple_fetch_worker, &fctx);
+        if (hr_prof && n_tok <= 16u)
+            fprintf(stderr, "p36: ple t=%.6f n=%u fetch=%.3f\n", hr_t1, n_tok, (p36_now_sec() - hr_t1) * 1e3);
+        free(rows);
     }
-    static int hr_prof = -1;
-    static FILE *hr_trace;
-    if (hr_prof < 0) {
-        const char *pe = getenv("HR_CYCPROF"), *tr = getenv("HR_PLE_TRACE");
-        hr_prof = pe && pe[0] == '2';
-        if (tr && tr[0]) hr_trace = fopen(tr, "ab");
-    }
-    if (hr_trace && n_tok <= 16u) fwrite(rows, sizeof(uint64_t), (size_t)n_tok * P36_Q4_PLE_HEADS, hr_trace);
-    {
-        const int hr_m = n_tok <= 16u ? hr_ple_prefetch_on() : 0;
-        if (hr_m == 1 || hr_m == 2 || (n_tok <= 16u && hr_kick_on())) (void)p36_gpu_kick();   /* layer 0 runs during the fetch */
-    }
-    const double hr_t1 = hr_prof ? p36_now_sec() : 0.0;
-    p36_qwen4_ple_fetch_ctx fctx = { rows, emb };
-    p36_parallel_for_rows(n_tok, 8, e->n_threads, p36_qwen4_ple_fetch_worker, &fctx);
-    if (hr_prof && n_tok <= 16u)
-        fprintf(stderr, "p36: ple t=%.6f n=%u fetch=%.3f\n", hr_t1, n_tok, (p36_now_sec() - hr_t1) * 1e3);
-    free(rows);
     bool ok = p36_gpu_tensor_write(stage, 0, emb, (uint64_t)n_tok * e_dim * sizeof(float));
     free(emb);
+    if (ok) hr04_ple_launch(rt->hr04_ple, s, pos0+n_tok, n_tok);
     /* key -> q4_gate and gated -> q4_xn: both are free until the next mix. */
     ok = ok &&
          p36_gpu_tensor_matmul_scaled(&e->model, q->ple_key, stage, rt->q4_gate,
@@ -1978,6 +2007,9 @@ static bool p36_qwen4_mtp_forward_slice(p36_session *s, const int *tokens,
                 p36_gpu_bcq_fh_use_router(!rsw || access(rsw, F_OK) == 0);
             if (tsw && talt && access(tsw, F_OK) == 0) top_p = talt;
         }
+        if (hr_mtp_depth > 1 && (s->rod04.mode & 16u)) top_p = 8u;
+        else if ((hr_mtp_depth > 1 && (s->rod04.mode & 2u)) ||
+                 (hr_mtp_depth == 1 && (s->rod04.mode & 32u))) top_p = 16u;
         if (rt->q4_mtp_fh_want_topk) {
             int n = p36_gpu_bcq_flashhead_topk(rt->mtp_head, top_p,
                                                rt->q4_mtp_fh_topk_ids,
@@ -2661,7 +2693,7 @@ static bool p36_sessions_recurrent_vulkan(p36_decode_item *items, int count,
                     P36_N_SSM_DT_RANK, 1) != 0 &&
                  p36_gpu_delta_net_decode_tensor(
                     cache->state, q, k, v, gb, proj,
-                    P36_N_SSM_DT_RANK, P36_N_SSM_STATE, 1) != 0;
+                    P36_N_SSM_DT_RANK, P36_N_SSM_STATE, 1, false) != 0;
         }
         p36_gpu_tensor_free(proj);
         p36_gpu_tensor_free(beta);
@@ -2940,7 +2972,7 @@ static bool p36_vulkan_spec_frontier_copy(p36_vulkan_recurrent_cache *dst,
     return true;
 }
 
-static bool p36_vulkan_spec_frontier_snapshot(p36_vulkan_runtime *rt) {
+static bool hr04_snapshot(p36_vulkan_runtime *rt, bool split) {
     if (!rt) return false;
     for (uint32_t il = 0; il < P36_N_LAYER; il++) {
         if (p36_layer_is_full_attention(il)) {
@@ -2949,15 +2981,39 @@ static bool p36_vulkan_spec_frontier_snapshot(p36_vulkan_runtime *rt) {
                                      4u * 128u * sizeof(float))) return false;
             continue;
         }
+
+        if (split) {
+            const p36_vulkan_recurrent_cache *a = &rt->recurrent[il], *b = &rt->spec_recurrent[il];
+            if (!a->state || !b->state || a->state == b->state ||
+                p36_gpu_tensor_bytes(a->state) != p36_gpu_tensor_bytes(b->state) ||
+                !p36_gpu_tensor_copy(b->conv, 0, a->conv, 0, p36_vulkan_recurrent_conv_bytes()))
+                return false;
+            continue;
+        }
         if (!p36_vulkan_spec_frontier_copy(&rt->spec_recurrent[il], &rt->recurrent[il])) return false;
     }
     if (rt->q4_ple_state && rt->q4_ple_spec_state &&
         !p36_gpu_tensor_copy(rt->q4_ple_spec_state, 0, rt->q4_ple_state, 0,
                              9u * P36_Q4_HC * P36_N_EMBD * sizeof(float))) return false;
+
+    /* Publish the swap only after the entire snapshot succeeded. The old
+     * recurrent state is now immutable in spec_recurrent. A failed verifier
+     * restores every layer from there via the ordinary rollback path. */
+    rt->rod04_split_snapshot = split;
+    if (split) for (uint32_t il = 0; il < P36_N_LAYER; ++il) {
+        if (p36_layer_is_full_attention(il)) continue;
+        p36_gpu_tensor *prior = rt->recurrent[il].state;
+        rt->recurrent[il].state = rt->spec_recurrent[il].state;
+        rt->spec_recurrent[il].state = prior;
+    }
     return true;
 }
 
-static bool p36_vulkan_spec_frontier_restore(p36_vulkan_runtime *rt) {
+static bool p36_vulkan_spec_frontier_snapshot(p36_vulkan_runtime *rt) {
+    return hr04_snapshot(rt, false);
+}
+
+static bool hr04_restore(p36_vulkan_runtime *rt, bool split) {
     if (!rt) return false;
     for (uint32_t il = 0; il < P36_N_LAYER; il++) {
         if (p36_layer_is_full_attention(il)) {
@@ -2966,12 +3022,22 @@ static bool p36_vulkan_spec_frontier_restore(p36_vulkan_runtime *rt) {
                                      4u * 128u * sizeof(float))) return false;
             continue;
         }
+
+        if (split) {
+            if (!p36_gpu_tensor_copy(rt->recurrent[il].conv, 0, rt->spec_recurrent[il].conv,
+                                     0, p36_vulkan_recurrent_conv_bytes())) return false;
+            continue;
+        }
         if (!p36_vulkan_spec_frontier_copy(&rt->recurrent[il], &rt->spec_recurrent[il])) return false;
     }
     if (rt->q4_ple_state && rt->q4_ple_spec_state &&
         !p36_gpu_tensor_copy(rt->q4_ple_state, 0, rt->q4_ple_spec_state, 0,
                              9u * P36_Q4_HC * P36_N_EMBD * sizeof(float))) return false;
     return true;
+}
+
+static bool p36_vulkan_spec_frontier_restore(p36_vulkan_runtime *rt) {
+    return hr04_restore(rt, false);
 }
 
 static bool p36_vulkan_verify_suffix_forward(p36_session *s,
@@ -2987,8 +3053,11 @@ static bool p36_vulkan_verify_suffix_forward(p36_session *s,
     /* Project every row through the graph's own output path: it applies
      * the Hadamard rotation of the output weight when the loader pre-
      * rotated it, which a plain matmul on rt->norm would miss. */
+    const bool wide = rt->rod04_split_snapshot && rt->rod04_wide_tile && n_tok >= 5u && n_tok <= 8u;
+    if (wide) p36_gpu_rod04_wide(rt->rod04_wide_tile);
     bool fwd = p36_forward_tokens_vulkan_into(s, tokens, NULL, NULL,
                                               n_tok, pos0, rt->spec_logits, true);
+    if (wide) p36_gpu_rod04_wide(0);
     rt->qsa_split_verify = false;
     p36_gpu_set_micro_batch(false);
     return fwd;
@@ -3096,7 +3165,7 @@ static bool p36_vulkan_spec_commit_partial(p36_session *s, uint32_t commit_n) {
                                  (uint64_t)(commit_n - 1u) * 2u * sizeof(int32_t),
                                  ids, sizeof(ids))) return false;
     }
-    if (!p36_vulkan_spec_frontier_restore(rt)) return false;
+    if (!hr04_restore(rt, rt->rod04_split_snapshot)) return false;
     /* Restore Qwen4 PLE state directly to after commit_n tokens (1 copy, 0 recompute) */
     if (rt->q4_ple_state && rt->q4_ple_spec_seq) {
         const uint64_t row_b = (uint64_t)P36_Q4_HC * P36_N_EMBD * sizeof(float);
@@ -3133,10 +3202,19 @@ static bool p36_vulkan_spec_commit_partial(p36_session *s, uint32_t commit_n) {
                 rt->recur_q, rt->recur_k, rt->recur_v, rt->recur_conv,
                 P36_N_SSM_DT_RANK, P36_N_SSM_GROUP, P36_N_SSM_STATE,
                 P36_N_SSM_CONV_DIM, commit_n, P36_RMS_EPS)) return false;
+
+        /* Replay requires each layer's saved gates. The live gate scratch
+         * was overwritten by later layers of the speculative forward. */
+        if (rt->rod04_split_snapshot) {
+            if (!p36_gpu_rod04_delta(cache->state, rt->spec_recurrent[il].state,
+                                     rt->recur_q, rt->recur_k, rt->recur_v, rt->spec_recur_gb[il],
+                                     rt->recur_proj, P36_N_SSM_DT_RANK, commit_n)) return false;
+            continue;
+        }
         if (!p36_gpu_delta_net_decode_tensor(
                 cache->state, rt->recur_q, rt->recur_k, rt->recur_v,
                 rt->spec_recur_gb[il], rt->recur_proj,
-                P36_N_SSM_DT_RANK, P36_N_SSM_STATE, commit_n)) return false;
+                P36_N_SSM_DT_RANK, P36_N_SSM_STATE, commit_n, false)) return false;
     }
     if (!p36_vulkan_update_last_h(rt, commit_n - 1u)) return false;
     if (!p36_gpu_tensor_copy(rt->logits, 0, rt->spec_logits,

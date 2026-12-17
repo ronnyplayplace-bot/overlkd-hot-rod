@@ -109,6 +109,12 @@ static int p36_spec_commit_pending_n(p36_session *s, const int *verify, int veri
             return -1;
         }
         bool replay;
+        if (rt->rod04_split_snapshot) {
+            if (err && errlen) snprintf(err, errlen, "split GDN replay failed at pos %u", start_pos);
+            p36_session_invalidate(s);
+            return -1;
+        }
+
         p36_gpu_set_micro_batch(true);
         replay = p36_forward_tokens_vulkan(s, verify, (uint32_t)commit_n, start_pos, true);
         p36_gpu_set_micro_batch(false);
@@ -138,8 +144,21 @@ static int p36_spec_commit_pending_n(p36_session *s, const int *verify, int veri
         if (commit_n > 1 && (!ref_env || ref_env[0] != '0')) {
             p36_gpu_tensor *h_slice = p36_gpu_tensor_view(
                 rt->q4_x, 0, (uint64_t)(commit_n - 1) * P36_Q4_HC * P36_N_EMBD * sizeof(float));
+            /* Qwen4 verification writes token embeddings to the
+             * previous ping-pong stage. All accepted rows are a prefix,
+             * including after a partial commit or accepted-prefix replay. */
+            const p36_gpu_tensor *rows = (s->rod04.mode & 8u) &&
+                s->engine->variant == P36_VARIANT_QWEN4EXP
+                ? rt->embed_stage[(rt->embed_flip ^ 1u) & 1u] : NULL;
             bool ok = h_slice && p36_qwen4_mtp_forward_slice(
-                s, verify + 1, h_slice, start_pos + 1u, (uint32_t)(commit_n - 1), false, true, NULL, 0u);
+                s, verify + 1, h_slice, start_pos + 1u, (uint32_t)(commit_n - 1), false, true, rows, 1u);
+            if (!ok && (rows || rt->rod04_split_snapshot)) {
+                p36_gpu_tensor_free(h_slice);
+                if (err && errlen) snprintf(err, errlen, "MTP refresh failed at pos %u", start_pos);
+                p36_session_invalidate(s);
+                return -1;
+            }
+            s->rod04.block.reuse = rows && ok ? commit_n - 1 : 0;
             p36_gpu_tensor_free(h_slice);
             (void)ok;
         }
@@ -895,6 +914,8 @@ static int p36_session_eval_lookup(p36_session *s, int first_token, int max_toke
         if (err && errlen) snprintf(err, errlen, "lookup verifier failed at pos %u", start_pos);
         return -1;
     }
+    s->rod04.block.vn = verify_n + 1;
+    s->rod04.block.lookup = verify_n;
     rc = p36_spec_commit_tokens(s, verify, verify_n, start_pos, row_tops,
                                 eos_token, accepted, err, errlen);
     if (rc > 1) {
@@ -1927,6 +1948,9 @@ static int p36_session_eval_copyrun(p36_session *s, int first_token, int max_tok
     }
     s->checkpoint_valid = true;
     p36_mtp_stats_add(w, commit_n, commit_n == w);
+    s->rod04.block.vn = w;
+    s->rod04.block.copy = w - 1;
+    s->rod04.block.tie = decode_last;
     if (stochastic && bonus >= 0 && verify[commit_n - 1] != eos_token)
         p36_session_set_spec_bonus(s, bonus, params, verify, commit_n);
     s->copyrun_tail_valid = true;
@@ -1956,6 +1980,363 @@ static int p36_session_eval_copyrun(p36_session *s, int first_token, int max_tok
         fputc('\n', stderr);
     }
     return commit_n;
+}
+#endif
+
+#ifndef P36_NO_GPU
+/* Diagnostic only. After draining the tier queue, fingerprint all main ring
+ * slots (including cold slots), page indirection, index data, recurrent state,
+ * prompt tokens, PLE and output state. No allocation proportional to context. */
+static bool hrdyn04_digest(p36_session *s, uint64_t *digest, uint64_t *bytes) {
+    p36_vulkan_runtime *rt = s->runtime;
+    uint64_t n = (uint64_t)s->checkpoint.len * sizeof(*s->checkpoint.v);
+    uint64_t h = hash_bytes(s->checkpoint.v, n);
+    uint32_t frontier[] = {hrt.gen, hrt.ring_lo, hrt.ring_hi, hrt.persist_hi};
+    h ^= hash_bytes(frontier, sizeof(frontier));
+    p36_gpu_tensor *list[6 * P36_MAX_LAYER + 6];
+    int count = 0;
+    for (uint32_t il = 0; il < P36_N_LAYER; ++il) {
+        if (p36_layer_is_full_attention(il)) {
+            list[count++] = rt->full[il].k;
+            list[count++] = rt->full[il].v;
+            list[count++] = rt->qsa_kpool_q8[il];
+            list[count++] = rt->qsa_kpool_sc[il];
+            list[count++] = rt->qsa_kraw_tail[il];
+        } else {
+            list[count++] = rt->recurrent[il].conv;
+            list[count++] = rt->recurrent[il].state;
+        }
+    }
+    for (uint32_t li = 0; li < hrt.n_main; ++li) list[count++] = hrt.L[li].g_tab;
+    list[count++] = rt->q4_ple_state;
+    list[count++] = rt->q4_last_h;
+    list[count++] = rt->last_h;
+    list[count++] = rt->last_h_raw;
+    list[count++] = rt->logits;
+    for (int i = 0; i < count; ++i) {
+        if (!list[i]) return false;
+        uint64_t len = p36_gpu_tensor_bytes(list[i]);
+        const void *p = p36_gpu_tensor_contents_named(list[i], "submit_wait_tensor_read");
+        if (!p) return false;
+        h = (h ^ hash_bytes(p, len)) * 1099511628211ull;
+        n += len;
+    }
+    *digest = h;
+    *bytes = n;
+    return true;
+}
+
+/* A changed prompt may still hit a verified text anchor. Treat that
+ * situation as reuse, so an optional restart cannot force a full prefill. */
+static bool hrdyn04_reuse(p36_session *s, int common, int prompt) {
+    if (!s->checkpoint_valid || s->vision_state) return false;
+    for (int i = 0; i < P36_HR_ANCHOR_MAX; ++i) {
+        p36_hr_anchor *a = &g_hr_anchor[i];
+        if (!a->valid || a->owner != s || a->pos > common || a->pos > s->checkpoint.len) continue;
+        if (a->has_logits ? a->pos != prompt : a->pos >= prompt) continue;
+        if (hr_rw_safe(a)) return true;
+    }
+    return false;
+}
+#endif
+#ifndef P36_NO_GPU
+typedef struct {
+    p36_gpu_tensor **slot;
+    uint64_t bytes;
+} hrdyn04_tensor;
+
+static int hrdyn04_slots(p36_vulkan_runtime *rt, hrdyn04_tensor *items) {
+    int n = 0;
+#define HR04_ADD(x) do { items[n++].slot = &rt->x; } while (0)
+    HR04_ADD(mtp_full.k); HR04_ADD(mtp_full.v);
+    HR04_ADD(mtp_tok_embd); HR04_ADD(mtp_e_norm); HR04_ADD(mtp_h_norm);
+    HR04_ADD(mtp_concat); HR04_ADD(mtp_cur); HR04_ADD(mtp_next);
+    HR04_ADD(mtp_head); HR04_ADD(mtp_logits);
+    HR04_ADD(q4_mtp_cur); HR04_ADD(q4_mtp_x); HR04_ADD(q4_mtp_h_in);
+    HR04_ADD(q4_mtp_h_norm); HR04_ADD(q4_mtp_e_proj); HR04_ADD(q4_mtp_tok_embd);
+    HR04_ADD(q4_mtp_e_norm);
+    HR04_ADD(qsa_kpool_q8[P36_N_LAYER]); HR04_ADD(qsa_kpool_sc[P36_N_LAYER]);
+    HR04_ADD(qsa_kraw_tail[P36_N_LAYER]);
+    HR04_ADD(spec_logits); HR04_ADD(spec_tops); HR04_ADD(spec_pack);
+    HR04_ADD(q4_ple_spec_state); HR04_ADD(q4_ple_spec_seq);
+    for (uint32_t il = 0; il <= P36_N_LAYER; ++il) {
+        if (il == P36_N_LAYER || p36_layer_is_full_attention(il)) {
+            HR04_ADD(qsa_spec_kraw_tail[il]);
+            if (il < P36_N_LAYER) HR04_ADD(qsa_spec_qk_rows[il]);
+        } else {
+            HR04_ADD(spec_recurrent[il].conv); HR04_ADD(spec_recurrent[il].state);
+            HR04_ADD(spec_recur_qkv[il]); HR04_ADD(spec_recur_gb[il]);
+        }
+    }
+#undef HR04_ADD
+    return n;
+}
+
+static uint64_t hrdyn04_available(void) {
+    FILE *f = fopen("/proc/meminfo", "r");
+    unsigned long long kb = 0;
+    if (f) {
+        char line[256];
+        while (fgets(line, sizeof(line), f))
+            if (sscanf(line, "MemAvailable: %llu", &kb) == 1) break;
+        fclose(f);
+    }
+    return kb * 1024ull;
+}
+
+static void hrdyn04_release(hrdyn04_tensor *items, int count) {
+    for (int i = 0; i < count; ++i) {
+        hrdyn04_destroy(*items[i].slot);
+        *items[i].slot = NULL;
+    }
+}
+
+static void hrdyn04_boundary(p36_session *s, int prompt, int output, int cached, int common, bool vision) {
+    if (!hrdyn04_enabled() || !p36_engine_uses_vulkan_runtime(s->engine)) return;
+    p36_vulkan_runtime *rt = s->runtime;
+    if (!rt || !rt->hrdyn04_blocks || P36_N_LAYER != 40) return;
+    const uint64_t weights = hrdyn04_weights(-1);
+    if (!weights) return;
+    const uint64_t mib = 1ull << 20;
+    const char *reserve = getenv("HR_DYNAMIC_RESERVE_MIB");
+    /* c2: 996 MiB at boot, 1298 MiB after release, 350 MiB required
+     * for the head and verifier. Keep 200 MiB above the external guard;
+     * c4 after live release: 1225..1239 MiB. Allow 48 MiB of hysteresis
+     * on top of the original 200 MiB guard cushion. */
+    long floor_mib = reserve ? strtol(reserve, NULL, 10) : 800;
+    if (floor_mib < 800 || floor_mib > 16384) floor_mib = 800;
+    const char *margin = getenv("HR_DYNAMIC_HYSTERESIS_MIB");
+    long gap_mib = margin ? strtol(margin, NULL, 10) : 48;
+    if (gap_mib < 32 || gap_mib > 16384) gap_mib = 48;
+    const char *path = getenv("HR_DYNAMIC_TEST_OFF");
+    bool force = path && *path && !access(path, F_OK);
+    uint32_t need = (uint32_t)prompt;
+    if (output > 0) need += (uint32_t)output;
+    const uint32_t next = hrdyn04_blocks(need, rt->qsa_max_blocks);
+    const bool fresh = !cached && !vision && !hrdyn04_reuse(s, common, prompt);
+    const double t0 = hrt_now_ms();
+    if (fresh && next < rt->hrdyn04_blocks) {
+        /* No continuation or restorable anchor. Reclaim the previous
+         * conversation's large index before testing the reload budget. */
+        p36_session_invalidate(s);
+        if (!hrdyn04_index(rt, need, true)) rt->hrdyn04_blocks = next;
+    }
+    const uint64_t extra = next > rt->hrdyn04_blocks ?
+        (uint64_t)(next - rt->hrdyn04_blocks) * 132u * 11u + next * 128ull : 0;
+    const uint64_t available = hrdyn04_available();
+    const uint64_t low = (uint64_t)floor_mib * mib + extra;
+    const bool off = force || vision || available < low;
+    const bool on = rt->mtp_enabled;
+    /* Only the one live runtime of a single-slot BCQ server may transition. */
+    static hrdyn04_tensor items[32 + 4 * P36_MAX_LAYER];
+    static int lookup;
+    static uint64_t scratch;
+    int count = hrdyn04_slots(rt, items);
+    const bool resume = !on && fresh && !off && scratch &&
+        available >= low + weights + scratch + (uint64_t)gap_mib * mib;
+    fprintf(stderr, "HR_DYNAMIC check mtp=%d pos=%d cached=%d need=%u available_mib=%llu growth_mib=%llu force=%d vision=%d\n",
+            on, s->checkpoint.len, cached, need, (unsigned long long)(available/mib),
+            (unsigned long long)(extra/mib), force, vision);
+    if (!(on && off) && !resume) return;
+    const char *check = getenv("HR_DYNAMIC_AUDIT");
+    const bool audit = on && check && !strcmp(check, "1");
+    uint64_t before = 0, after = 0, n_before = 0, n_after = 0;
+    if (!p36_gpu_synchronize() || !hrt_init(rt, rt->prefill_cap) ||
+        hrt.n_main != 10 || !hrt.L[10].g_tab) return;
+    if (on) {
+        /* Finish queued reads with the old layer set. NVMe offsets are
+         * layer-major, so removing the final layer moves no main pages. */
+        pthread_mutex_lock(&hrt.mu);
+        while (hrt.inflight) pthread_cond_wait(&hrt.cv_done, &hrt.mu);
+        pthread_mutex_unlock(&hrt.mu);
+        hrt_apply(rt);
+        hrt_flush_tabs();
+        if (hrt.failed || !p36_gpu_synchronize()) return;
+        scratch = 0;
+        for (int i = 0; i < count; ++i) {
+            if (!*items[i].slot) return;
+            items[i].bytes = p36_gpu_tensor_bytes(*items[i].slot);
+            scratch += items[i].bytes;
+        }
+        if (audit && !hrdyn04_digest(s, &before, &n_before)) {
+            fprintf(stderr, "HR_DYNAMIC audit failed to read initial state\n");
+            return;
+        }
+        if (!hrdyn04_weights(0)) return;
+        lookup = s->engine->lookup_k;
+        s->engine->lookup_k = 0;
+        hrt.n_layers = hrt.n_main;
+        hrt.head_lo = 0;
+        hrdyn04_release(items, count);
+        /* Fixed checkpoint layout keeps the main frontier reusable. */
+    } else {
+        /* Restore only on an actual cache miss. An active continuation
+         * keeps the main KV, even if the free-memory estimate rebounds. */
+        for (int i = 0; i < count; ++i) {
+            uint64_t size = items[i].bytes;
+            if (items[i].slot == &rt->qsa_kpool_q8[P36_N_LAYER]) size = next * 128ull;
+            if (items[i].slot == &rt->qsa_kpool_sc[P36_N_LAYER]) size = next * 4ull;
+            if (!(*items[i].slot = p36_gpu_tensor_alloc(size))) {
+                hrdyn04_release(items, i);
+                fprintf(stderr, "HR_DYNAMIC deferred: scratch allocation failed\n");
+                return;
+            }
+        }
+        if (!hrdyn04_weights(1)) {
+            hrdyn04_release(items, count);
+            fprintf(stderr, "HR_DYNAMIC deferred: weight allocation failed\n");
+            return;
+        }
+        s->engine->lookup_k = lookup;
+        hrt.n_layers = hrt.n_main + 1;
+    }
+    rt->mtp_enabled = s->engine->mtp_ready = g_p36_qwen4.mtp_bcq_ready = !on;
+    s->mtp_draft_valid = s->spec_tail_valid = s->copyrun_tail_valid = false;
+    s->spec_tail_tops_raw = s->spec_bonus_valid = false;
+    s->mtp_draft_token = -1;
+    rt->q4_mtp_fh_valid = rt->q4_mtp_fh_topk_valid = rt->q4_mtp_fh_want_topk = false;
+    if (!on) {
+        p36_session_invalidate(s);
+        /* The normal prefill now repopulates every MTP row from token zero. */
+    } else if (audit) {
+        bool ok = hrdyn04_digest(s, &after, &n_after) && before == after && n_before == n_after;
+        fprintf(stderr, "HR_DYNAMIC audit pos=%d bytes=%llu before=%016llx after=%016llx match=%d\n",
+                s->checkpoint.len, (unsigned long long)n_before, (unsigned long long)before,
+                (unsigned long long)after, ok);
+        if (!ok) p36_die("HR_DYNAMIC main state changed during release");
+    }
+    fprintf(stderr, "HR_DYNAMIC %s weights=%llu scratch=%llu tensors=%d layers=%u pos=%d available_mib=%llu ms=%.2f\n",
+            on ? "released" : "restored", (unsigned long long)weights,
+            (unsigned long long)scratch, count, hrt.n_layers, s->checkpoint.len,
+            (unsigned long long)(hrdyn04_available()/mib), hrt_now_ms()-t0);
+}
+#endif
+
+void p36_hrdyn04_boundary(p36_session *s, int prompt, int output, int cached, int common, bool vision) {
+#ifndef P36_NO_GPU
+    hrdyn04_boundary(s, prompt, output, cached, common, vision);
+#else
+    (void)s; (void)prompt; (void)output; (void)cached; (void)common; (void)vision;
+#endif
+}
+
+
+#include "hr04_image.inc"
+
+static unsigned hr04_wide(void) {
+    const char *path = getenv("HR04_WIDE_FILE"), *value = getenv("HR04_WIDE");
+    char buf[16];
+    if (path && *path) {
+        FILE *f = fopen(path, "rb");
+        if (!f) return 0;
+        size_t n = fread(buf, 1, sizeof(buf), f);
+        bool ok = !ferror(f) && n < sizeof(buf) && !memchr(buf, 0, n);
+        fclose(f);
+        if (!ok) return 0;
+        buf[n] = 0;
+        value = buf;
+    }
+    if (!value || (*value != '4' && *value != '8')) return 0;
+    unsigned config = (unsigned)(*value++ - '0');
+    if (config == 8u) {
+        if (*value == 'd') { config |= 16u; ++value; }
+        else if (*value == 'u') { config |= 32u; ++value; }
+        else if (*value == 'h') { config |= 48u; ++value; }
+    }
+    return value[strspn(value, " \t\r\n")] ? 0u : config;
+}
+
+static unsigned hr04_mask(void) {
+    const char *path = getenv("HR04_MODE_FILE");
+    const char *value = getenv("HR04_MODE");
+    char buf[32], *end;
+    if (path && *path) {
+        FILE *f = fopen(path, "rb");
+        if (!f) return 0;
+        size_t n = fread(buf, 1, sizeof(buf), f);
+        bool ok = !ferror(f) && n < sizeof(buf) && !memchr(buf, 0, n);
+        fclose(f);
+        if (!ok) return 0;
+        buf[n] = 0;
+        value = buf;
+    }
+    if (!value || !*value) return 0;
+    unsigned long mask = strtoul(value, &end, 10);
+    if (end == value || mask > 255) return 0;
+    return end[strspn(end, " \t\r\n")] ? 0 : (unsigned)mask;
+}
+
+void p36_rod04_begin(p36_session *s) {
+    const char *v = getenv("HR04_STATS");
+    memset(&s->rod04, 0, sizeof(s->rod04));
+    s->rod04.mode = hr04_mask();
+    s->rod04.stats = v && !strcmp(v, "1");
+}
+
+void p36_rod04_block(p36_session *s, int kind) {
+    s->rod04.kind = kind;
+    memset(&s->rod04.block, 0, sizeof(s->rod04.block));
+}
+
+void p36_rod04_note(p36_session *s, int pos, int cn, int kept, bool sampled) {
+    hr04_policy *p = &s->rod04;
+    hr04_block *b = &p->block;
+    if (p->mode & 1u) {
+        /* Estimate the chance that an additional head call contributes a
+         * committed token, including margin gates and upstream misses. */
+        for (int d = 2; d <= b->attempts && d < P36_MTP_MAX_DRAFT; ++d) {
+            unsigned k = b->bucket[d];
+            if (p->depth[p->kind][d][k].tries >= 32) {
+                p->depth[p->kind][d][k].tries /= 2;
+                p->depth[p->kind][d][k].hits /= 2;
+            }
+            p->depth[p->kind][d][k].tries++;
+            if (cn > d && b->mtp >= d) p->depth[p->kind][d][k].hits++;
+        }
+    }
+    if (!p->stats || cn <= 0) return;
+    const int vn = b->vn ? b->vn : cn;
+    const int ma = cn - 1 < b->mtp ? cn - 1 : b->mtp;
+    const int la = b->lookup ? cn - 1 - ma : 0;
+    const int mr = ma < b->mtp;
+    const int lr = !mr && la < b->lookup;
+    const int reject = cn < vn && !b->tie;
+    fprintf(stderr, "p36: rod04 pos=%d mode=%u kind=%d st=%d vn=%d cn=%d kept=%d "
+            "calls=%d mtp=%d ma=%d mr=%d lookup=%d la=%d lr=%d copy=%d ca=%d "
+            "reject=%d tie=%d gate=%d stop=%d pair=%d reuse=%d split=%d "
+            "m1=%.3f m2=%.3f m3=%.3f\n",
+            pos, p->mode, p->kind, sampled, vn, cn, kept, b->attempts, b->mtp,
+            ma, mr, b->lookup, la, lr, b->copy, b->copy ? cn - 1 : 0, reject,
+            b->tie, b->gate, b->stop, b->pairs, b->reuse, b->split,
+            (double)b->margin[1], (double)b->margin[2], (double)b->margin[3]);
+}
+
+#ifndef P36_NO_GPU
+static bool hr04_continue(hr04_policy *p, int d) {
+    if (!(p->mode & 1u) || d < 2) return true;
+    const unsigned k = p->block.margin[d - 1] >= 2.0f;
+    p->block.bucket[d] = (int)k;
+    /* Probe every eighth skipped opportunity. Never inspect a candidate
+     * before deciding to draw it. The threshold is an experimental prior. */
+    unsigned n = p->depth[p->kind][d][k].tries;
+    if (n < 8 || 4u * p->depth[p->kind][d][k].hits >= n) return true;
+    return (++p->depth[p->kind][d][k].probes % 8u) == 0;
+}
+
+static int hr04_recent(const p36_session *s, int first, int cap, int *out) {
+    /* Four previous IDs plus pending ID. Only use the continuation after
+     * the first actual MTP draw agrees. Never truncate the target context. */
+    const int n = s->checkpoint.len;
+    if (cap < 3 || n < 7) return 0;
+    const int *v = s->checkpoint.v;
+    const int lo = n > 2048 ? n - 2048 : 4;
+    for (int i = n - 3; i >= lo; --i) {
+        if (v[i] != first || memcmp(v + i - 4, v + n - 4, 4 * sizeof(*v))) continue;
+        int count = n - i < cap ? n - i : cap;
+        memcpy(out, v + i, count * sizeof(*v));
+        return count;
+    }
+    return 0;
 }
 #endif
 
@@ -2070,6 +2451,8 @@ int p36_session_eval_speculative(p36_session *s, int first_token,
             return -1;
         }
         const bool use_spec_path = stochastic || pt.active;
+        hr04_block *r04 = &s->rod04.block;
+        const bool pair = (s->rod04.mode & 4u) && stochastic && !pt.active;
 
         /* Draft from the hidden the previous cycle left in last_h, before the
          * target runs: the verify pass below covers the pending token and every
@@ -2080,7 +2463,7 @@ int p36_session_eval_speculative(p36_session *s, int first_token,
         verify[0] = first_token;
         verify_n = 1;
         prev_token = first_token;
-        rt->q4_mtp_fh_want_topk = use_spec_path;
+        rt->q4_mtp_fh_want_topk = use_spec_path && !pair;
         if (hr_orc_m == -1) hr_oracle_rec(start_pos, first_token);
         bool hr_orc_used = false;
         if (hr_orc_m >= 2 && !use_spec_path) {
@@ -2098,6 +2481,11 @@ int p36_session_eval_speculative(p36_session *s, int first_token,
         float hr_rj_gate_m = 0.0f;
         hr_ple_prefetch(s, verify, 0u, start_pos);
         while (!hr_orc_used && verify_n < mtp_cap && prev_token != eos_token) {
+            if (!hr_sd && !hr04_continue(&s->rod04, verify_n)) {
+                r04->stop = verify_n;
+                break;
+            }
+            r04->attempts++;
             float margin = 0.0f;
             const p36_gpu_tensor *h = verify_n == 1
                 ? (g_p36_qwen4.mtp_bcq_ready ? rt->q4_last_h
@@ -2121,10 +2509,24 @@ int p36_session_eval_speculative(p36_session *s, int first_token,
                                           rt->qsa_kraw_tail[P36_N_LAYER], 0,
                                           4u * 128u * sizeof(float));
             }
+
+            if (pair && rt->q4_mtp_fh_valid) {
+                /* Shift logits by -max. Sampling and rejection use exactly
+                 * the same q; the target still uses full-vocabulary logits. */
+                rt->q4_mtp_fh_topk_ids[0] = rt->q4_mtp_fh_top1;
+                rt->q4_mtp_fh_topk_ids[1] = rt->q4_mtp_fh_top2;
+                rt->q4_mtp_fh_topk_vals[0] = 0.0f;
+                rt->q4_mtp_fh_topk_vals[1] = -rt->q4_mtp_fh_margin;
+                rt->q4_mtp_fh_topk_n = rt->q4_mtp_fh_top2 >= 0 ? 2 : 1;
+                rt->q4_mtp_fh_topk_valid = true;
+                rt->q4_mtp_fh_valid = false;
+                r04->pairs++;
+            }
             int tok = use_spec_path
                 ? p36_mtp_pick_spec(s, params, &pt, verify, verify_n, stochastic,
                                     &margin, &draft_dists[verify_n - 1])
                 : p36_mtp_pick(s, &margin);
+            r04->margin[verify_n] = margin;
             if (tok < 0) break;
             if (!use_spec_path && margin < 2.0f && rt->q4_mtp_fh_top2 >= 0 && (hr_ple_prefetch_on() == 2 || hr_ple_prefetch_on() == 4)) {
                 /* near tie: the runner-up is the likeliest correction = next cycle's first token */
@@ -2142,6 +2544,7 @@ int p36_session_eval_speculative(p36_session *s, int first_token,
             if (!hr_sd && e->mtp_margin > 0.0f && margin < e->mtp_margin) {
                 hr_rj_gate_tok = tok;
                 hr_rj_gate_m = margin;
+                r04->gate = verify_n;
                 break;
             }
             if (hr_rj) hr_rj_m[verify_n] = margin;
@@ -2151,6 +2554,10 @@ int p36_session_eval_speculative(p36_session *s, int first_token,
             prev_token = tok;
             n_draft++;
             hr_ple_prefetch(s, verify, (uint32_t)verify_n - 1u, start_pos);
+
+            if ((s->rod04.mode & 64u) && lookup_k_eff <= 1 && verify_n == 2 &&
+                !hr_sd && !hr_rj && g_p36_qwen4.mtp_bcq_ready)
+                lookup_n = hr04_recent(s, first_token, draft_cap, lookup);
             if (lookup_n > 2 && verify_n == 2 && lookup[0] == first_token &&
                 tok == lookup[1] && tok != eos_token) {
                 /* The draft agreed with the chain's first step: take the rest
@@ -2228,9 +2635,18 @@ int p36_session_eval_speculative(p36_session *s, int first_token,
             if (err && errlen) snprintf(err, errlen, "MTP penalty finalize failed");
             return -1;
         }
-        if (!p36_vulkan_spec_frontier_snapshot(rt)) {
+        const unsigned wide = verify_n >= 5 && verify_n <= 8 && e->model.is_bcq &&
+                              (s->rod04.mode & 128u) ? hr04_wide() : 0;
+        const bool split = (s->rod04.mode & 128u) && e->variant == P36_VARIANT_QWEN4EXP &&
+                           rt->recur_state_f16 && rt->recur_conv_fused &&
+                           P36_N_SSM_STATE == 128u && (verify_n <= 4 || wide) && !rt->clover_preview &&
+                           p36_gpu_rod04_supported();
+        r04->split = split;
+        rt->rod04_wide_tile = split ? wide : 0;
+        if (!hr04_snapshot(rt, split)) {
             for (int i = 0; i < P36_MTP_MAX_DRAFT; i++) p36_spec_dist_free(&draft_dists[i]);
             p36_spec_pen_cleanup(s, &pt);
+            if (split) p36_session_invalidate(s);
             if (err && errlen) snprintf(err, errlen, "MTP state snapshot failed");
             return -1;
         }
@@ -2240,7 +2656,7 @@ int p36_session_eval_speculative(p36_session *s, int first_token,
         bool have_bonus = false;
         if (!use_spec_path) {
             if (!p36_vulkan_verify_suffix_tops(s, verify, (uint32_t)verify_n, start_pos, row_tops)) {
-                if (!p36_vulkan_spec_frontier_restore(rt)) p36_session_invalidate(s);
+                if (!p36_vulkan_spec_frontier_restore(rt) || split) p36_session_invalidate(s);
                 for (int i = 0; i < P36_MTP_MAX_DRAFT; i++) p36_spec_dist_free(&draft_dists[i]);
                 p36_spec_pen_cleanup(s, &pt);
                 if (err && errlen) snprintf(err, errlen, "MTP target verifier failed at pos %u", start_pos);
@@ -2256,7 +2672,7 @@ int p36_session_eval_speculative(p36_session *s, int first_token,
             if (!p36_vulkan_verify_suffix_spec(s, verify, verify_n, start_pos, eos_token,
                                                params, &pt, draft_dists, stochastic,
                                                &v_commit, &bonus_tok, &have_bonus)) {
-                if (!p36_vulkan_spec_frontier_restore(rt)) p36_session_invalidate(s);
+                if (!p36_vulkan_spec_frontier_restore(rt) || split) p36_session_invalidate(s);
                 for (int i = 0; i < P36_MTP_MAX_DRAFT; i++) p36_spec_dist_free(&draft_dists[i]);
                 p36_spec_pen_cleanup(s, &pt);
                 if (err && errlen) snprintf(err, errlen, "MTP target verifier failed at pos %u", start_pos);
@@ -2294,6 +2710,9 @@ int p36_session_eval_speculative(p36_session *s, int first_token,
             for (int i = 0; i < verify_n; i++) hr_rj_tok(e, verify[i]);
             for (uint32_t i = 0; i < hr_tv_n && i < (uint32_t)verify_n; i++) hr_rj_tok(e, hr_tv[4u * i]);
         }
+        r04->vn = verify_n;
+        r04->mtp = n_draft;
+        r04->lookup = n_lookup;
         hr_specstat_note(verify_n, commit_n);
         s->spec_tail_start = start_pos;
         s->spec_tail_commit = commit_n;

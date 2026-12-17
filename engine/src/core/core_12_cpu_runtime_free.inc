@@ -326,7 +326,7 @@ extern void (*p36_hr_tier_batch_cb)(uint32_t t0, uint32_t n);
 
 enum { HRT_LAYERS = 16, HRT_PAGE = 4096, HRT_NONE = 0xffffffffu, HRT_THREADS = 32,
        HRT_WROW = 1024, HRT_WCOLD = 256 };   /* candidate row of qsa_tier_cand: the first HRT_WCOLD entries are the wish list */
-typedef struct hrt_job { struct hrt_job *next; uint32_t li, blk, gen; bool read_ok; uint8_t *page; } hrt_job;
+typedef struct hrt_job { struct hrt_job *next; uint32_t li, blk, gen; uint64_t ordinal; bool read_ok; uint8_t *page; } hrt_job;
 typedef struct {
     uint32_t *tab;            /* host copy of the cold table: block -> slot (>= R) or HRT_NONE */
     uint32_t dirty[1024];     /* changed entries since the last upload */
@@ -450,6 +450,8 @@ static void hrt_enqueue(uint32_t li, uint32_t blk) {
     if (!j || posix_memalign((void **)&j->page, HRT_PAGE, HRT_PAGE)) {
         free(j); hrt.failed = true; return;
     }
+    static uint64_t serial; /* one submitting inference thread */
+    j->ordinal=++serial;
     j->li = li; j->blk = blk; j->gen = hrt.gen; j->next = NULL;
     hrt.L[li].pend[blk] = hrt.gen;
     pthread_mutex_lock(&hrt.mu);
@@ -579,6 +581,8 @@ static void hrt_reset(p36_vulkan_runtime *rt) {
         memset(L->slot_blk, 0xff, (size_t)hrt.C * sizeof(uint32_t));
         memset(L->slot_stamp, 0, (size_t)hrt.C * sizeof(uint32_t));
         L->n_used = 0; L->want_rows = 0; L->stamp = 2;
+        const char *replay = getenv("HR_ANCHOR_TIER");
+        if(replay && !strcmp(replay,"1")) L->hand=0;
         L->tab_dirty = false; L->n_dirty = 0;
         if (!p36_gpu_tensor_write(L->g_tab, 0, L->tab, (uint64_t)hrt.max_blocks * sizeof(uint32_t))) hrt.failed = true;
     }
@@ -860,6 +864,28 @@ static bool hrt_sync_fetch(p36_vulkan_runtime *rt, uint32_t li, uint32_t t0, uin
     pthread_mutex_lock(&hrt.mu);
     while (hrt.inflight) pthread_cond_wait(&hrt.cv_done, &hrt.mu);
     pthread_mutex_unlock(&hrt.mu);
+    /* All workers have completed. Recreate the LIFO order of a single
+     * reader. Only the synchronous prefill calls this path. This preserves
+     * both the actual page set and the eviction policy on a replay. */
+    const char *stable=getenv("HR_ANCHOR_TIER");
+    if (stable && !strcmp(stable,"1")) {
+        pthread_mutex_lock(&hrt.mu);
+        hrt_job *sorted=NULL;
+        while(hrt.done) {
+            hrt_job *node=hrt.done;
+            hrt.done=node->next;
+            /* Insert in ascending order, normally at the front. */
+            hrt_job **at=&sorted;
+            while(*at && (*at)->ordinal<node->ordinal) at=&(*at)->next;
+            node->next=*at;
+            *at=node;
+        }
+        while(sorted) {
+            hrt_job *node=sorted;
+            sorted=node->next; node->next=hrt.done; hrt.done=node;
+        }
+        pthread_mutex_unlock(&hrt.mu);
+    }
     hrt_apply(rt);
     if (li == 0 && getenv("HR_KVTIER_LOG") && ((hrt.n_fwd % 64u) == 0u || n_tok < 512))
         fprintf(stderr,"HR_REFILL missing=%llu queued=%llu eligible=%llu extra=%llu installed_incl_async=%llu\n",
@@ -906,6 +932,55 @@ extern uint32_t hr_loan_reserve(const void *,uint32_t,uint32_t);
  * profile). Bank-free profiles (HR_BCQ_BANKS unset/0: every expert resident)
  * allocate their own KV like upstream PreonStar and grow it on demand. */
 static bool p36_hr_banked = false;
+extern int hrdyn04_begin(const void *, uint64_t);
+extern void hrdyn04_end(void);
+extern uint64_t hrdyn04_weights(int);
+extern void hrdyn04_destroy(p36_gpu_tensor *);
+
+static bool hrdyn04_enabled(void) {
+    const char *opt = getenv("HR_DYNAMIC_MTP");
+    return opt && !strcmp(opt, "1") && !getenv("HR_RESERVE_NO_MTP") &&
+           getenv("HR_COMPACT_KV") && !p36_hr_banked;
+}
+
+/* Index data are append-only until a real reset. Keep the logical maximum
+ * for score strides and NVMe addressing. Round in 128K-position steps, the
+ * release's short profile. Reserve extra rows for look-ahead writes. */
+static uint32_t hrdyn04_blocks(uint32_t need, uint32_t limit) {
+    uint64_t n = ((uint64_t)need + P36_MTP_MAX_DRAFT + 3u) / 4u;
+    n = (n + 32767u) & ~32767ull;
+    return n > limit ? limit : (uint32_t)n;
+}
+
+static bool hrdyn04_resize(p36_gpu_tensor **slot, uint64_t bytes, bool reset) {
+    uint64_t old = p36_gpu_tensor_bytes(*slot);
+    if (old == bytes || (!reset && old > bytes)) return true;
+    p36_gpu_tensor *t = p36_gpu_tensor_alloc(bytes);
+    if (!t) return false;
+    if (!reset && (!p36_gpu_tensor_copy(t, 0, *slot, 0, old) || !p36_gpu_synchronize())) {
+        p36_gpu_tensor_free(t);
+        return false;
+    }
+    hrdyn04_destroy(*slot);
+    *slot = t;
+    return true;
+}
+
+static bool hrdyn04_index(p36_vulkan_runtime *rt, uint32_t need, bool reset) {
+    uint32_t blocks = hrdyn04_blocks(need, rt->qsa_max_blocks);
+    if (!reset && blocks <= rt->hrdyn04_blocks) return true;
+    if (!p36_gpu_synchronize()) return false;
+    for (uint32_t il = 0; il <= P36_N_LAYER; ++il) {
+        if (!rt->qsa_kpool_q8[il]) continue;
+        if (!hrdyn04_resize(&rt->qsa_kpool_q8[il], (uint64_t)blocks * 128u, reset) ||
+            !hrdyn04_resize(&rt->qsa_kpool_sc[il], (uint64_t)blocks * sizeof(float), reset)) return false;
+    }
+    rt->hrdyn04_blocks = blocks;
+    fprintf(stderr, "HR_DYNAMIC index_blocks=%u layers=%d reset=%d\n",
+            blocks, 10 + rt->mtp_enabled, reset);
+    return true;
+}
+
 static void p36_vulkan_runtime_free(p36_vulkan_runtime *rt) {
     if (!rt) return;
     if (rt->ink) {
@@ -1259,6 +1334,8 @@ static p36_vulkan_runtime *p36_vulkan_runtime_create(int ctx_size,
             const uint32_t max_blk = ((uint32_t)ctx_size + 3u) >> 2u;
             const uint32_t sc_rows = prefill_cap < 64u ? prefill_cap : 64u;
             rt->qsa_max_blocks = max_blk;
+            if (enable_mtp && hrdyn04_enabled()) rt->hrdyn04_blocks = hrdyn04_blocks(0, max_blk);
+            const uint32_t physical = rt->hrdyn04_blocks ? rt->hrdyn04_blocks : max_blk;
             rt->hr_tier_pending_init = true;
             { if(fit){rt->qsa_qk=p36_gpu_tensor_view(rt->q4_seq,(uint64_t)prefill_cap*1024u*4u,(uint64_t)prefill_cap * 640u * sizeof(float)); if(!rt->qsa_qk)goto fail;}else{rt->qsa_qk      = p36_gpu_tensor_alloc((uint64_t)prefill_cap * 640u * sizeof(float));} }
             { if(fit){rt->qsa_k=p36_gpu_tensor_view(rt->q4_seq,(uint64_t)prefill_cap*1664u*4u,(uint64_t)prefill_cap * 128u * sizeof(float)); if(!rt->qsa_k)goto fail;}else{rt->qsa_k       = p36_gpu_tensor_alloc((uint64_t)prefill_cap * 128u * sizeof(float));} }
@@ -1277,8 +1354,8 @@ static p36_vulkan_runtime *p36_vulkan_runtime_create(int ctx_size,
             for (uint32_t il = 0; il <= P36_N_LAYER; il++) {
                 if (il < P36_N_LAYER && !p36_layer_is_full_attention(il)) continue;
                 if (il == P36_N_LAYER && !enable_mtp) continue;
-                rt->qsa_kpool_q8[il]  = p36_gpu_tensor_alloc((uint64_t)max_blk * 128u);
-                rt->qsa_kpool_sc[il]  = p36_gpu_tensor_alloc((uint64_t)max_blk * sizeof(float));
+                rt->qsa_kpool_q8[il]  = p36_gpu_tensor_alloc((uint64_t)physical * 128u);
+                rt->qsa_kpool_sc[il]  = p36_gpu_tensor_alloc((uint64_t)physical * sizeof(float));
                 rt->qsa_kraw_tail[il] = p36_gpu_tensor_alloc(4u * 128u * sizeof(float));
                 if (!rt->qsa_kpool_q8[il] || !rt->qsa_kpool_sc[il] || !rt->qsa_kraw_tail[il] ||
                     !p36_gpu_tensor_zero(rt->qsa_kraw_tail[il])) goto fail;
@@ -1415,6 +1492,7 @@ static bool p36_vulkan_runtime_reserve_kv(p36_vulkan_runtime *rt,
     if (!p36_hr_banked) {
         /* Bank-free: upstream PreonStar growth (1.25x steps, exact-need retry). */
         if (!rt || need > limit || rows > need) return false;
+        if (rt->hrdyn04_blocks && !hrdyn04_index(rt, need, false)) return false;
         for (uint32_t il = 0; il < P36_N_LAYER; il++) {
             p36_vulkan_full_attn_cache *c;
             uint32_t cap;

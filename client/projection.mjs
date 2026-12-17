@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import { planHint } from "./direct.mjs";
 import { historyHints } from "./history.mjs";
 
 // A pure projection of each prefix. A new turn must never rewrite an earlier
@@ -10,7 +11,15 @@ export function annotator() {
     const users = [];
     let used = 0, count = 0, active = false;
     const allowance = Math.min(32768, Math.floor(context / 12));
+    let reminder="", repeats=0, refreshBytes=0;
     const output = messages.map(m => {
+      if(m.role==="user"){reminder=""; repeats=0;}
+      if(m.role==="tool" && reminder && repeats<2 && typeof m.content==="string" &&
+         refreshBytes+Buffer.byteLength(reminder)<=Math.min(32768, Math.floor(context/12)-allowance)){
+        refreshBytes+=Buffer.byteLength(reminder);
+        count++; repeats++;
+        return {...m,content:m.content+reminder};
+      }
       if (m.role !== "user" || used >= allowance) return m;
       const parts = typeof m.content === "string" ? [m.content] :
         Array.isArray(m.content) ? m.content.filter(p=>p.type==="text").map(p=>p.text) : [];
@@ -30,7 +39,10 @@ export function annotator() {
         quote + "--- End search results. Each quotation refers to one original occurrence. " +
         "Use these hits directly. They are in memory, not project paths. " +
         "Follow the user's tool and output restrictions. Do not copy data into a shell. ---\n\n";
-      const size = Buffer.byteLength(note);
+      const hint = planHint(parts.at(-1));
+      if(hint && parts.at(-1).length>=8192 && used+Buffer.byteLength(note+hint)<=allowance)
+        reminder="\n\n[Local index refresh. Same source lines, not new occurrences. The tool result is above. Each source location identifies one occurrence. Repeated matches are references to the original input.]"+note;
+      const size = Buffer.byteLength(note+hint);
       if (size + used > allowance) return m;
       used += size;
       count++;
@@ -52,10 +64,10 @@ export function annotator() {
         }
         return s+note;
       }
-      if (typeof m.content === "string") return {...m,content:enrich(m.content)};
+      if (typeof m.content === "string") return {...m,content:enrich(m.content)+hint};
       const pos = m.content.findLastIndex(p=>p.type==="text");
-      return {...m,content:m.content.map((p,i)=> i===pos ? {...p,text:enrich(p.text)} : p)};
+      return {...m,content:m.content.map((p,i)=> i===pos ? {...p,text:enrich(p.text)+hint} : p)};
     });
-    return {output, used, count};
+    return {output, used:used+refreshBytes, count};
   };
 }

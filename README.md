@@ -8,7 +8,7 @@
 
 Local AI for game development on AMD BC-250. **HOT ROD** is OVERLKD Studio’s project to make repurposed hardware useful for everyday coding, rapid prototyping, and iteration. It combines a Vulkan inference engine, local clients, and an enclosure designed around the board.
 
-**v1.3.0 · HOTROD-CODER v2 Large · 128K to 1M · AMD BC-250 · Vulkan · Linux**
+**v1.4.0 · HOTROD-CODER v2 Large · Auto context up to 1M · AMD BC-250 · Vulkan · Linux**
 
 [Install](INSTALL.md) · [Engine](#engine-and-model) · [Benchmark kit](#quickstart) · [Benchmarks](#benchmarks) · [Hugging Face evaluation](https://huggingface.co/spaces/overlkd/hot-rod-development-preview) · [Roadmap](#roadmap) · [Credits](THIRD_PARTY.md) · [Discover our games & software](#discover-our-games--software)
 
@@ -16,11 +16,11 @@ Local AI for game development on AMD BC-250. **HOT ROD** is OVERLKD Studio’s p
 
 [**HOTROD-CODER v2 Large**](https://huggingface.co/overlkd/HOTROD-CODER-v2-Large-BCQ) runs locally on a 16 GB BC-250 with the [Vulkan engine](engine/) and NVMe storage. The [smaller v2](https://huggingface.co/overlkd/HOTROD-CODER-v2-BCQ) and its [v1.2.0 instructions](https://github.com/ronnyplayplace-bot/overlkd-hot-rod/blob/v1.2.0/INSTALL.md) remain available.
 
-### What changed in v1.3.0
+### What changed in v1.4.0
 
-Start at **128K with MTP** for everyday coding. Restart with `--context 256K`, `512K` or `1M` to trade speculative decoding for memory headroom. The optional [Pi client](client/) quotes matching lines from long pasted sources and handles screenshots in a separate 65,536-position window.
+**Auto** keeps one server running as your conversation grows. It starts with speculative decoding (MTP) and releases the draft model when the next request needs more memory. The text limit is 1,048,576 positions including output. Use `--context 128K` for the previous fixed default. Manual 256K, 512K and 1M remain available.
 
-In one growing, indexed Pi session the engine processed 1,027,824 input positions, reusing 531,952. That step took **34 min 59 s**. The next two answers took 24.9 and 16.5 seconds. A cold million-token request and unaided recall across the entire history remain unverified.
+Reuse the same v2 Large files. The [Pi client](client/) can quote source lines and handle screenshots in a temporary 65,536-position window. The engine can restore a matching text prefix after the image. Long inputs still take minutes, and exact recall depends on the task.
 
 [Install and switch profiles](INSTALL.md) · [Measurements and limitations](INSTALL.md#measurements) · [Changelog](CHANGELOG.md)
 
@@ -107,7 +107,7 @@ These reports document separate model and workload configurations. See the indiv
 
 | Track | Status |
 | --- | --- |
-| **STABLE** | v1.3.0 defaults to 128K with MTP. Larger contexts are manual options. |
+| **STABLE** | v1.4.0 defaults to Auto. Use --context 128K for the v1.3.0 default. |
 | **LAB** | Adaptive MTP widths have serial-equivalence evidence on a narrow workload. Long-context allocation, separate API and client checks, and broader independent quality checks are ongoing. |
 | **V1** | Deliver the complete reproducible engine and local tooling, a Studio quantization with documented lineage and independent validation, a clean installer with rollback, and a physically fit-tested printable enclosure with validated cooling. Qualify agreed throughput, latency, context, memory and quality milestones on representative workloads. |
 

@@ -1,16 +1,15 @@
 import { randomBytes } from "node:crypto";
-import { mkdir, writeFile } from "node:fs/promises";
+import { mkdir, readFile, readdir, writeFile } from "node:fs/promises";
 import { createServer, request } from "node:http";
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
 import { pipeline } from "node:stream/promises";
 import { pathToFileURL } from "node:url";
 import { annotator } from "./projection.mjs";
-import { contextFromProps, MAX_OUTPUT, projectRequest, RequestError, VISION_CONTEXT } from "./request.mjs";
+import { contextFromProps, MAX_BODY, MAX_OUTPUT, projectRequest, RequestError, VISION_CONTEXT } from "./request.mjs";
 
 const MODEL_ALIAS = "hotrod-coder-v2";
 const UPSTREAM = "http://127.0.0.1:8080";
-const MAX_BODY = 64 * 1024 * 1024;
 const REQUEST_TIMEOUT = 2 * 60 * 60 * 1000;
 
 async function readBody(stream, max = MAX_BODY) {
@@ -116,6 +115,54 @@ async function serverInfo(path) {
   return response.json();
 }
 
+export async function installProfile({ directory, port, key, context, vision }) {
+  await mkdir(directory, { recursive: true, mode: 0o700 });
+  // Pi auto-loads a subdirectory with an index.ts entry point. Copy only
+  // the runtime hooks, so moving the checkout never breaks a saved profile.
+  const extension = join(directory, "extensions", "hotrod-local");
+  const entry = 'import { estimateTokens } from "@earendil-works/pi-coding-agent";\n' +
+    'import { register } from "./hooks.mjs";\n' +
+    'export default function (pi) { register(pi, estimateTokens); }\n';
+  await mkdir(extension, { recursive: true, mode: 0o700 });
+  const contents = await readdir(extension, { withFileTypes: true });
+  if (contents.length && (contents.some(file => !file.isFile()) ||
+      !contents.some(file => file.name === "index.ts") ||
+      await readFile(join(extension, "index.ts"), "utf8") !== entry)) {
+    throw new Error("The generated extension directory is already in use. Choose another HOTROD_PI_DIR.");
+  }
+  for (const name of ["direct.mjs", "tool-policy.mjs", "vision.mjs", "compact.mjs", "hooks.mjs"]) {
+    const source = await readFile(new URL("./" + name, import.meta.url));
+    await writeFile(join(extension, name), source, { mode: 0o600 });
+  }
+  await writeFile(join(extension, "index.ts"), entry, { mode: 0o600 });
+  const provider = {
+    baseUrl: `http://127.0.0.1:${port}/v1`,
+    api: "openai-completions",
+    apiKey: key,
+    compat: { supportsDeveloperRole: false, supportsStore: false,
+      supportsReasoningEffort: false, maxTokensField: "max_tokens", thinkingFormat: "qwen-chat-template" },
+    models: [{ id: MODEL_ALIAS, name: "HOTROD Local", reasoning: true, input: vision ? ["text", "image"] : ["text"],
+      contextWindow: context, maxTokens: MAX_OUTPUT,
+      ...(vision ? { inputLimits: { images: { resize: { maxBytes: 2_600_000 } } } } : {}),
+      thinkingLevelMap: { minimal: null, xhigh: "xhigh", max: null },
+      samplingParamsByThinkingLevel: Object.fromEntries(
+        Object.entries({ off: 0, low: 384, medium: 1024, high: 4096, xhigh: 8192 }).map(([level, cap]) =>
+          [level, cap ? { reasoning_effort: level, thinking_budget: Math.min(cap, MAX_OUTPUT / 2) } :
+            { reasoning_effort: level }])) }],
+  };
+  await writeFile(join(directory, "models.json"), JSON.stringify({ providers: { "hotrod-local": provider } }, null, 2),
+    { mode: 0o600 });
+  try {
+    await writeFile(join(directory, "settings.json"), JSON.stringify({
+      defaultProvider: "hotrod-local", defaultModel: MODEL_ALIAS,
+      retry: { enabled: false }, defaultThinkingLevel: "high", httpIdleTimeoutMs: 7_200_000,
+      compaction: { enabled: true, reserveTokens: MAX_OUTPUT + 256, keepRecentTokens: 8192 },
+    }, null, 2), { flag: "wx", mode: 0o600 });
+  } catch (error) {
+    if (error.code !== "EEXIST") throw error;
+  }
+}
+
 async function main() {
   const [props, catalog] = await Promise.all([serverInfo("/props"), serverInfo("/v1/models")]);
   const context = contextFromProps(props);
@@ -130,29 +177,7 @@ async function main() {
   });
   try {
     const directory = resolve(process.env.HOTROD_PI_DIR ?? join(homedir(), ".hotrod-pi"));
-    await mkdir(directory, { recursive: true, mode: 0o700 });
-    const provider = {
-      baseUrl: `http://127.0.0.1:${server.address().port}/v1`,
-      api: "openai-completions",
-      apiKey: key,
-      compat: { supportsDeveloperRole: false, supportsStore: false,
-        supportsReasoningEffort: false, maxTokensField: "max_tokens", thinkingFormat: "qwen-chat-template" },
-      models: [{ id: MODEL_ALIAS, name: "HOTROD Local", reasoning: true, input: vision ? ["text", "image"] : ["text"],
-        contextWindow: context, maxTokens: MAX_OUTPUT,
-        samplingParamsByThinkingLevel: Object.fromEntries(["off", "low", "medium", "high"].map(level =>
-          [level, { reasoning_effort: level }])) }],
-    };
-    await writeFile(join(directory, "models.json"), JSON.stringify({ providers: { "hotrod-local": provider } }, null, 2),
-      { mode: 0o600 });
-    try {
-      await writeFile(join(directory, "settings.json"), JSON.stringify({
-        defaultProvider: "hotrod-local", defaultModel: MODEL_ALIAS,
-        defaultThinkingLevel: "high", httpIdleTimeoutMs: 7_200_000,
-        compaction: { enabled: true, reserveTokens: MAX_OUTPUT + 256, keepRecentTokens: 8192 },
-      }, null, 2), { flag: "wx", mode: 0o600 });
-    } catch (error) {
-      if (error.code !== "EEXIST") throw error;
-    }
+    await installProfile({ directory, port: server.address().port, key, context, vision });
     console.log(`HOTROD ready. Text context: ${context}.${vision ? ` Image window: ${VISION_CONTEXT}.` : ""}`);
     console.log(`Set PI_CODING_AGENT_DIR to ${directory} and run pi --provider hotrod-local --model ${MODEL_ALIAS}.`);
   } catch (error) {

@@ -297,7 +297,9 @@ void p36_gpu_cleanup(void) {
     p36_vk_kernel_destroy(&p36_vk.delta_net_cols_f16);
     p36_vk_kernel_destroy(&p36_vk.delta_net_decode);
     p36_vk_kernel_destroy(&p36_vk.delta_net_decode_reg);
+    p36_vk_kernel_destroy(&p36_vk.delta_net_rod04);
     p36_vk_kernel_destroy(&p36_vk.delta_net_decode_reg_f16);
+    p36_vk_kernel_destroy(&p36_vk.delta_net_decode_pair_f16);
     p36_vk_kernel_destroy(&p36_vk.delta_net_fast);
     p36_vk_kernel_destroy(&p36_vk.delta_net);
     p36_vk_kernel_destroy(&p36_vk.delta_gates);

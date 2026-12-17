@@ -1,5 +1,12 @@
 # Changelog
 
+## v1.4.0 – 2026-12-17
+
+- Auto is now the default on AMD BC-250. It grows the attention index up to a 1,048,576-position text window and releases MTP under memory pressure. Use `--context 128K` for the previous fixed default. Manual 256K, 512K and 1M continue to run without MTP.
+- Improved Vulkan prefill and verification paths, NVMe prefix reuse and text restoration after screenshots. Pi can use a local source index. The combined image, text and reply budget remains 65,536 positions.
+- Keep your verified HOTROD-CODER v2 Large weights and optional projector. This is an engine and client update. No new model download is required.
+- Long prompts can take tens of minutes. Measurements cover one BC-250 and assisted retrieval in a growing conversation. Cold million-token ingestion, exact recall and identical continuations across runs are unverified.
+
 ## v1.3.0 – 2026-12-17
 
 - [HOTROD-CODER v2 Large](https://huggingface.co/overlkd/HOTROD-CODER-v2-Large-BCQ) ships separately. Keep the smaller model in its own directory.

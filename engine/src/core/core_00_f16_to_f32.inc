@@ -850,7 +850,23 @@ struct p36_engine {
     void *ink_batch;   /* p36_ink_batch_state, batched decode scratch */
 };
 
+
+typedef struct {
+    int vn, mtp, lookup, gate, attempts, pairs, copy, tie, stop, reuse, split;
+    int bucket[P36_MTP_MAX_DRAFT];
+    float margin[P36_MTP_MAX_DRAFT];
+} hr04_block;
+
+typedef struct {
+    unsigned mode;
+    bool stats;
+    int kind;
+    hr04_block block;
+    struct { unsigned tries, hits, probes; } depth[4][P36_MTP_MAX_DRAFT][2];
+} hr04_policy;
+
 struct p36_session {
+    hr04_policy rod04;
     p36_engine *engine;
     int ctx_size;
     p36_tokens checkpoint;
@@ -1032,6 +1048,8 @@ typedef struct {
     uint32_t prefill_cap;
     bool recur_conv_fused;
     bool recur_state_f16;
+    bool hr_prefill_pair;
+    struct hr04_lookahead *hr04_ple;
     p36_vulkan_full_attn_cache full[P36_MAX_LAYER];
     p36_vulkan_recurrent_cache recurrent[P36_MAX_LAYER];
     p36_gpu_tensor *hidden;
@@ -1090,6 +1108,8 @@ typedef struct {
     p36_gpu_tensor *spec_recur_gb[P36_MAX_LAYER];
     bool clover_preview;
     bool attn_kv_only;       /* MTP KV fill: full-attn layer writes K/V only */
+    bool rod04_split_snapshot;
+    unsigned rod04_wide_tile;
     bool qsa_split_verify;   /* set by p36_vulkan_verify_suffix_tops only */
     uint32_t clover_block_size;
     p36_gpu_tensor *spec_logits;
@@ -1123,6 +1143,7 @@ typedef struct {
     p36_gpu_tensor *qsa_kraw_tail[P36_MAX_LAYER + 1];
     p36_gpu_tensor *qsa_qk, *qsa_k, *qsa_q, *qsa_scores, *qsa_sel_blk;
     uint32_t qsa_max_blocks;
+    uint32_t hrdyn04_blocks;
     bool hr_tier_pending_init;         /* HR_KVTIER: set up at the first sparse forward */
     /* Qwen4 speculative verify rollback + BCQ MTP state */
     p36_gpu_tensor *q4_last_h;         /* [8192] 4-stream HC residual before output_hc */

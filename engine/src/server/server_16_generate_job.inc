@@ -79,6 +79,12 @@ static void generate_job(server *s, server_slot *slot, job *j) {
                                            request_ctx);
         return;
     }
+    if (s->slot_count == 1 && getenv("HR04_IMAGE_CACHE") && !s->kv.enabled) {
+        extern void p36_hr_image_turn(p36_session *, const p36_tokens *, bool, bool);
+        pthread_mutex_lock(&s->inference_mu);
+        p36_hr_image_turn(slot->session, &j->req.prompt, multimodal, j->req.cache_prompt_off);
+        pthread_mutex_unlock(&s->inference_mu);
+    }
     if ((multimodal || p36_session_has_vision_state(slot->session)) &&
         !p36_session_vision_prefix_matches(slot->session, j->req.images, j->req.image_count)) {
         pthread_mutex_lock(&s->inference_mu);
@@ -158,6 +164,13 @@ static void generate_job(server *s, server_slot *slot, job *j) {
         free(disk_cache_path);
         p36_tokens_free(&effective_prompt);
         return;
+    }
+    if (s->slot_count == 1 && getenv("HR_DYNAMIC_MTP")) {
+        extern void p36_hrdyn04_boundary(p36_session *, int, int, int, int, bool);
+        pthread_mutex_lock(&s->inference_mu);
+        p36_hrdyn04_boundary(slot->session, prompt_tokens, j->req.max_tokens,
+                          cached, common, multimodal || continued_vision);
+        pthread_mutex_unlock(&s->inference_mu);
     }
     j->req.cached_tokens = cached;
     telemetry_begin_request(s, slot, &j->req, prompt_tokens, cached);
@@ -416,6 +429,7 @@ static void generate_job(server *s, server_slot *slot, job *j) {
     qwen_tool_decode_tracker_init(&qwen_tool_tracker);
 
     server_generation_enter(s);
+    p36_rod04_begin(slot->session);
 #ifndef P36_NO_GPU
     const bool spec_prof = getenv("P36_SPEC_PROF") != NULL;
     if (spec_prof) p36_gpu_prof_reset();
@@ -522,6 +536,8 @@ static void generate_job(server *s, server_slot *slot, job *j) {
         int toks[P36_COPYRUN_MAX_W + 1];   /* MTP steps return <= 17, copy runs more */
         int ntok = 0;
         const int block_start = p36_session_pos(slot->session);
+        p36_rod04_block(slot->session, in_tool_call ? (greedy_tool_syntax ? 2 : 3)
+                                                  : (thinking.inside ? 1 : 0));
         /* Sampling, penalties and logit_bias are verified exactly inside the
          * speculative step (rejection sampling + GPU penalty/bias rows), so MTP
          * no longer needs plain greedy.  Without an MTP head only prompt lookup
@@ -838,6 +854,7 @@ static void generate_job(server *s, server_slot *slot, job *j) {
              * entire context (the recurrent state cannot be truncated): ~4 s at 3k
              * tokens, 0.3 s/token of tool-call decode in practice. */
         }
+        p36_rod04_note(slot->session, block_start, ntok, kept, temperature > 0.0f);
         if (kept < ntok && !text_stop && strcmp(finish, "error")) {
             pthread_mutex_lock(&s->inference_mu);
             p36_session_rewind(slot->session, block_start + kept);

@@ -303,6 +303,47 @@ int p36_gpu_delta_net_gates_tensor(p36_gpu_tensor *gb,
     return 1;
 }
 
+/* Pairing requires the same BC250 register scan as the 512-token path.
+ * A stock shader directory without the optional bridge must stay usable. */
+bool p36_gpu_prepare_prefill_pair(void) {
+    if (!p36_gpu_init() || !p36_vk.bc250 || p36_gpu_quality ||
+        !p36_vk_use_gpu_recurrent() || !p36_vk_use_delta_decode() ||
+        p36_vk_use_delta_col_prefill() || getenv("P36_VK_DELTA_COLS") ||
+        getenv("P36_PF2K_SWITCH") || p36_pf2k_letters()[0]) return false;
+    pthread_mutex_lock(&p36_vk_mu);
+    bool ok = p36_vk_kernel_init(&p36_vk.delta_net_decode_pair_f16) != 0;
+    pthread_mutex_unlock(&p36_vk_mu);
+    return ok;
+}
+
+bool p36_gpu_rod04_supported(void) {
+    return p36_vk.bc250 && !p36_gpu_quality && p36_vk_use_gpu_recurrent() &&
+           p36_vk_use_delta_decode() && !getenv("P36_VK_DELTA_COLS");
+}
+
+int p36_gpu_rod04_delta(p36_gpu_tensor *state, const p36_gpu_tensor *prior,
+                        const p36_gpu_tensor *q, const p36_gpu_tensor *k, const p36_gpu_tensor *v,
+                        const p36_gpu_tensor *gb, p36_gpu_tensor *out,
+                        uint32_t heads, uint32_t rows) {
+    const uint64_t vec = (uint64_t)heads * 128u;
+    if (!heads || !rows || rows > 8u || state == prior ||
+        !p36_gpu_tensor_range_ok(prior, 0, vec * 128u * sizeof(uint16_t)) ||
+        !p36_gpu_tensor_range_ok(state, 0, vec * 128u * sizeof(uint16_t)) ||
+        !p36_gpu_tensor_range_ok(q, 0, vec * rows * sizeof(float)) ||
+        !p36_gpu_tensor_range_ok(k, 0, vec * rows * sizeof(float)) ||
+        !p36_gpu_tensor_range_ok(v, 0, vec * rows * sizeof(float)) ||
+        !p36_gpu_tensor_range_ok(gb, 0, 2ull * heads * rows * sizeof(float)) ||
+        !p36_gpu_tensor_range_ok(out, 0, vec * rows * sizeof(float))) return 0;
+    uint32_t push[3] = {heads, 128u, rows};
+    const p36_gpu_tensor *bindings[7] = {state, q, k, v, gb, out, prior};
+    pthread_mutex_lock(&p36_vk_mu);
+    if (p36_vk.prof_kernel) p36_vk_prof_next_bytes = 2u * state->bytes;
+    int ok = p36_vk_run_unlocked("delta_net_rod04", &p36_vk.delta_net_rod04,
+                                  bindings, push, sizeof(push), heads, 4u, 1u);
+    pthread_mutex_unlock(&p36_vk_mu);
+    return ok;
+}
+
 /* n_tok sequential state updates in one dispatch: the kernel loops tokens
  * inside the workgroup, preserving the exact per-head chain order, so a
  * prefill batch costs one dispatch instead of n_tok barrier-separated
@@ -315,7 +356,7 @@ int p36_gpu_delta_net_decode_tensor(p36_gpu_tensor *state,
                                     p36_gpu_tensor *out,
                                     uint32_t n_heads,
                                     uint32_t state_dim,
-                                    uint32_t n_tok) {
+                                    uint32_t n_tok, bool paired) {
     uint64_t vec_bytes = (uint64_t)n_heads * state_dim * sizeof(float);
     uint64_t gb_bytes = 2u * (uint64_t)n_heads * sizeof(float);
     uint64_t state_bytes = vec_bytes * state_dim;
@@ -336,6 +377,14 @@ int p36_gpu_delta_net_decode_tensor(p36_gpu_tensor *state,
         uint32_t n_tok;
     } push = { n_heads, state_dim, n_tok };
     const p36_gpu_tensor *bindings[6] = { state, q, k, v, gb, out };
+    if (paired) {
+        if (!state_f16 || n_tok != 1024u || state_dim != 128u) return 0;
+        pthread_mutex_lock(&p36_vk_mu);
+        int ok = p36_vk_run_unlocked("delta_net_pair", &p36_vk.delta_net_decode_pair_f16,
+                                      bindings, &push, sizeof(push), n_heads, state_dim / 32u, 1);
+        pthread_mutex_unlock(&p36_vk_mu);
+        return ok;
+    }
     /* PF2K 'd': CPT columns per thread, optional software-pipelined loads (bit-identical to
      * delta_net_decode_reg_f16 for n_tok > 4).  P36_PF2K_DELTA selects the variant (microbench mb3). */
     if (!p36_gpu_quality && state_f16 && state_dim == 128u && n_tok >= 16u && p36_pf2k_on('d')) {

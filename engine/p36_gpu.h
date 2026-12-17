@@ -17,6 +17,10 @@
 typedef struct p36_gpu_tensor p36_gpu_tensor;
 
 int p36_gpu_init(void);
+bool p36_gpu_prepare_prefill_pair(void);
+void hr04_dense_set(unsigned mode);
+bool hr04_bcq_switch(unsigned mode, p36_gpu_tensor *mid, p36_gpu_tensor *mid16,
+                      p36_gpu_tensor *embed, p36_gpu_tensor *ple);
 void p36_gpu_cleanup(void);
 
 /* Host-side row splitter for Vulkan parity ops. Each callback must preserve
@@ -778,6 +782,12 @@ int p36_gpu_delta_net_gates_tensor(
 
 /* p36_delta_net_decode(): n_tok recurrent state updates + readouts, applied
  * strictly in token order. */
+void p36_gpu_rod04_wide(unsigned tile);
+bool p36_gpu_rod04_supported(void);
+int p36_gpu_rod04_delta(p36_gpu_tensor *state, const p36_gpu_tensor *prior,
+                        const p36_gpu_tensor *q, const p36_gpu_tensor *k, const p36_gpu_tensor *v,
+                        const p36_gpu_tensor *gb, p36_gpu_tensor *out,
+                        uint32_t heads, uint32_t rows);
 int p36_gpu_delta_net_decode_tensor(
         p36_gpu_tensor       *state,
         const p36_gpu_tensor *q,
@@ -787,7 +797,7 @@ int p36_gpu_delta_net_decode_tensor(
         p36_gpu_tensor       *out,
         uint32_t                n_heads,
         uint32_t                state_dim,
-        uint32_t                n_tok);
+        uint32_t                n_tok, bool paired);
 
 int p36_gpu_clover_bd_gdn_tensor(
         const p36_gpu_tensor *state,

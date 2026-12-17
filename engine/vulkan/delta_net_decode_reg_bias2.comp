@@ -87,7 +87,12 @@ void main(void) {
         }
         outj = subgroupClusteredAdd(outj, LANES);
         if (lane == 0u) y[vec + j] = outj * norm;
+#ifdef HR_PAIR
+        // Preserve the F16 store/reload at the omitted 512-token boundary.
+        if ((pc.n_tok<=4u || tok==511u) && tok+1u<pc.n_tok) {
+#else
         if (pc.n_tok<=4u && tok+1u<pc.n_tok) {
+#endif
             for (uint r=0u;r<ROWS;r+=2u) {
                 vec2 pair_out=bridge_pair(vec2(state[r],state[r+1u]));
                 state[r]=pair_out.x;
