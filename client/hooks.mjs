@@ -1,6 +1,6 @@
 import { directOnly, namedPlan } from "./direct.mjs";
 import { LoopGuard, interruptionNotice } from "./tool-policy.mjs";
-import { projectScreens, toolWindow } from "./vision.mjs";
+import { projectScreens, toolWindow, reviewWindow } from "./vision.mjs";
 import { retainToolTails } from "./compact.mjs";
 
 const local = ctx => ctx.model?.provider === "hotrod-local" && ctx.model.id === "hotrod-coder-v2";
@@ -87,7 +87,7 @@ export function register(pi, estimateTokens) {
   });
   pi.on("context", (event, ctx) => {
     if (!local(ctx)) return;
-    const source = toolWindow(event.messages, ctx.getSystemPrompt(), estimateTokens);
+    const source = toolWindow(reviewWindow(event.messages), ctx.getSystemPrompt(), estimateTokens);
     const messages = projectScreens(source);
     // Keep at most the four newest images in this projection. The bridge
     // budgets user attachments using complete turns after Pi serialization.

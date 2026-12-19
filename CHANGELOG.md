@@ -1,5 +1,18 @@
 # Changelog
 
+## v1.4.2 – 2026-12-19
+
+HOT ROD v1.4.2 updates the portable Pi client and installation files. The Vulkan server, kernels, tokenizer and HOTROD-CODER v2 Large weights are unchanged from v1.4.1.
+
+- Inspect a trusted local app with an optional Playwright tool. Each call returns visible text, page errors and a screenshot.
+- Temporarily narrow eligible screenshot requests after successful edits. The stored Pi history stays intact.
+- Preserve LF line endings for build and launch scripts across checkouts.
+- [Play all four game builds](https://overlkd.com/hotrod/) and [review the measurements](https://github.com/ronnyplayplace-bot/overlkd-hot-rod/blob/v1.4.2/UPDATE6.md). HOTROD's Frost Relay has a blocked mission. The games used the private Studio client on engine 1.4.1.
+
+[Install or roll back](https://github.com/ronnyplayplace-bot/overlkd-hot-rod/blob/v1.4.2/INSTALL.md) · [Browser setup](https://github.com/ronnyplayplace-bot/overlkd-hot-rod/blob/v1.4.2/client/README.md#optional-browser-check) · [Large model](https://huggingface.co/overlkd/HOTROD-CODER-v2-Large-BCQ)
+
+Auto allows up to 1,048,576 text positions including output. Images share a separate 65,536-position limit with text and output. Growing a long session still takes minutes. The portable client does not include Studio's GPU scheduler or system memory helpers.
+
 ## v1.4.1 – 2026-12-17
 
 Auto now shares more work across the GPU during draft verification and prompt processing. It uses smaller tiles for the expert down projection. The v2 Large weights, draft weights, manual profiles and context limits are unchanged.

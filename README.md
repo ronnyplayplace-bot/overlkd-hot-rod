@@ -8,13 +8,19 @@
 
 Local AI for game development on AMD BC-250. **HOT ROD** is OVERLKD Studio’s project to make repurposed hardware useful for everyday coding, rapid prototyping, and iteration. It combines a Vulkan inference engine, local clients, and an enclosure designed around the board.
 
-**v1.4.1 · HOTROD-CODER v2 Large · Auto context up to 1M · AMD BC-250 · Vulkan · Linux**
+**v1.4.2 · HOTROD-CODER v2 Large · Auto context up to 1M · AMD BC-250 · Vulkan · Linux**
 
 [Install](INSTALL.md) · [Engine](#engine-and-model) · [Benchmark kit](#quickstart) · [Benchmarks](#benchmarks) · [Hugging Face evaluation](https://huggingface.co/spaces/overlkd/hot-rod-development-preview) · [Roadmap](#roadmap) · [Credits](THIRD_PARTY.md) · [Discover our games & software](#discover-our-games--software)
 
 ## Engine and model
 
 [**HOTROD-CODER v2 Large**](https://huggingface.co/overlkd/HOTROD-CODER-v2-Large-BCQ) runs locally on a 16 GB BC-250 with the [Vulkan engine](engine/) and NVMe storage. The [smaller v2](https://huggingface.co/overlkd/HOTROD-CODER-v2-BCQ) and its [v1.2.0 instructions](https://github.com/ronnyplayplace-bot/overlkd-hot-rod/blob/v1.2.0/INSTALL.md) remain available.
+
+### Update 6 · v1.4.2
+
+[Play the four games](https://overlkd.com/hotrod/) · [Results and known bugs](UPDATE6.md) · [Optional browser setup](client/README.md#optional-browser-check)
+
+This patch adds a local browser tool for Pi and a temporary view for eligible screenshot requests after edits. The inference engine and v2 Large weights are unchanged. The games used the private 1.4.1 client. HOTROD's Frost Relay cannot complete its central mission.
 
 ### What changed in v1.4.1
 
@@ -109,7 +115,7 @@ These reports document separate model and workload configurations. See the indiv
 
 | Track | Status |
 | --- | --- |
-| **STABLE** | v1.4.1 defaults to Auto. Use --context 128K for the v1.3.0 default. |
+| **STABLE** | v1.4.2 defaults to Auto. Use --context 128K for the v1.3.0 default. |
 | **LAB** | Adaptive MTP widths have serial-equivalence evidence on a narrow workload. Long-context allocation, separate API and client checks, and broader independent quality checks are ongoing. |
 | **V1** | Deliver the complete reproducible engine and local tooling, a Studio quantization with documented lineage and independent validation, a clean installer with rollback, and a physically fit-tested printable enclosure with validated cooling. Qualify agreed throughput, latency, context, memory and quality milestones on representative workloads. |
 

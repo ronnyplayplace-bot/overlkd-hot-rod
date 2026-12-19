@@ -58,16 +58,39 @@ For completed print and JSON runs, Pi can defer threshold compaction until the n
 
 Enable vision on the server before starting the bridge. The bridge checks `modalities.vision` at startup. Use `node client/start.mjs --text-only` to disable attachments. Attach up to four PNG or JPEG files through Pi, for example with `pi --no-tools -p @screen.png "Describe this screenshot."`.
 
-The image window shares 65,536 positions across text, tools, images and the response. The bridge keeps the current turn intact and adds complete earlier turns as space permits. A conservative estimate can reject large requests before inference. On a server context overflow the bridge can retry with the current turn alone. Shorten the request or start a separate image session if it still exceeds the limit.
+The image window shares 65,536 positions across text, tools, images and the response. For manual images the bridge keeps the current turn intact and adds complete earlier turns as space permits. A conservative estimate can reject large requests before inference. On a server context overflow the bridge can retry with the current turn alone. Shorten the request or start a separate image session if it still exceeds the limit.
 
-A tool returning a screenshot in a long session can use a temporary window. Pi restores the text history after the response. A later text turn omits earlier image data. Attach a screenshot again to inspect it visually. Browser automation requires a separate compatible Pi tool.
+A tool returning a screenshot in a long session can use a temporary window. Pi restores the text history after the response. A later text turn omits earlier image data. Attach a screenshot again to inspect it visually. Browser automation requires the optional tool below or a compatible Pi extension.
+
+## Optional browser check
+
+Start a trusted, self-contained development app on an explicit loopback port. Start the server **with vision** and the bridge as above. From the repository root in another terminal, with the same Pi profile, install the extension separately. This example uses a POSIX shell and a project already running on port 5173.
+
+~~~sh
+TOOLS="$HOME/.hotrod-tools-1.4.2"
+mkdir -p "$TOOLS"
+cp client/browser.mjs "$TOOLS/browser.mjs"
+npm install --prefix "$TOOLS" --ignore-scripts --no-save --no-package-lock playwright@1.56.1
+node "$TOOLS/node_modules/playwright/cli.js" install chromium --only-shell
+cp client/test-browser.mjs "$TOOLS/test-browser.mjs"
+HOTROD_TEST_BROWSER=1 node --test "$TOOLS/test-browser.mjs"
+export HOTROD_PREVIEW_URL=http://127.0.0.1:5173/
+export PI_CODING_AGENT_DIR="$HOME/.hotrod-pi"
+pi --provider hotrod-local --model hotrod-coder-v2 -e "$TOOLS/browser.mjs" --tools browser -p "Use the browser tool and describe the initial screen."
+~~~
+
+Use your app's actual address. Install Chromium's OS dependencies if needed. Omit `--tools browser` to allow Pi's usual coding tools too. Omit `-e` to leave this extension off. Each call opens a clean Chromium context, runs up to 12 click, fill, key or reload steps and returns text, page exceptions and a JPEG. Include the whole interaction in one call. No login or save state carries over. The extension limits requests to the preview origin and blocks WebSockets. Avoid remote dependencies, hot reload and redirects. This is a developer tool for trusted local code. It does not isolate your machine. Check actions and screenshots yourself.
+
+On an eligible browser capture following a successful write or edit, the client can temporarily replace earlier tool exchanges in that turn with a changed-path list. The prompt and browser group stay visible. A new edit, failed tool or ambiguous pairing disables that shortcut. Earlier results can matter for correctness. Inspect the saved session when in doubt. The 64K image limit still applies.
+
+New profiles start on high. Select `--thinking off`, `low`, `medium`, `high` or `xhigh`. The bridge requests 384, 1,024, 4,096 and 6,144 thinking tokens respectively for the four enabled levels after the half-output cap. These are request budgets. Actual generation varies.
 
 ## Tests
 
 From the repository root, run the local checks with Node.js.
 
 ~~~sh
-node --test client/test-history.mjs client/test-projection.mjs client/test-bridge.mjs client/test-policy.mjs client/test-vision.mjs client/test-profile.mjs client/test-pi.mjs
+node --test client/test-history.mjs client/test-projection.mjs client/test-bridge.mjs client/test-policy.mjs client/test-vision.mjs client/test-profile.mjs client/test-pi.mjs client/test-review.mjs
 ~~~
 
 The Pi integration test runs when `HOTROD_PI_CLI` points to the installed Pi 1.9.1 Node entry file. It uses a temporary profile, a loopback mock server, an actual Pi file read and a tiny PNG. It checks tool blocking, source quotations, image transport, post-answer deferral and resume. It requires no model or GPU.

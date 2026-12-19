@@ -4,7 +4,13 @@
 
 ![HOT ROD Development Preview](hot-rod-banner.png)
 
-# Introducing the HOT ROD Development Preview
+# HOT ROD Development Preview · Update 6
+
+[Install v1.4.2](INSTALL.md) · [Play the four games](https://overlkd.com/hotrod/) · [Review the results and limitations](UPDATE6.md)
+
+The Pi bridge now includes an optional browser extension for trusted local apps. The Vulkan engine and HOTROD-CODER v2 Large weights are unchanged.
+
+## Original preview
 
 What can a repurposed AMD BC-250 do for local game development? HOT ROD is our attempt to find out in practical coding and iteration workflows.
 

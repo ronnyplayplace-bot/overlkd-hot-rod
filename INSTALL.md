@@ -1,4 +1,4 @@
-# Run HOT ROD v1.4.1 on an AMD BC-250
+# Run HOT ROD v1.4.2 on an AMD BC-250
 
 Use this guide for **HOTROD-CODER v2 Large (BCQ)** on Linux. It starts one server on the loopback interface. The engine is built from source. The model and optional image projector are separate downloads.
 
@@ -20,8 +20,10 @@ Check that the AMD GPU appears through RADV before continuing.
 ## 2. Build alongside the previous version
 
 ~~~bash
-git clone --branch v1.4.1 --single-branch https://github.com/ronnyplayplace-bot/overlkd-hot-rod.git hotrod-1.4.1
-cd hotrod-1.4.1/engine
+git clone --branch v1.4.2 --single-branch https://github.com/ronnyplayplace-bot/overlkd-hot-rod.git hotrod-1.4.2
+cd hotrod-1.4.2
+sha256sum --strict --check SHA256SUMS
+cd engine
 make -j2 p36-server p36_test GLSLC_OPT=glslc
 ./p36_test --qwen-tool-call-format --server
 test -x ./p36-server
@@ -137,7 +139,13 @@ To return to the previous fixed default, restart with `--context 128K`, check `n
 
 Follow the [Pi client guide](client/README.md) to enable local source quotations and temporary screenshot requests. Restart the bridge and Pi after changing profiles. The bare HTTP server does not build the client index. Use a two-hour request timeout for long work. The server listens on loopback and has no authentication. Keep it private. The launcher installs no service or system watchdog.
 
+### v1.4.2 client upgrade
+
+Use a fresh Pi profile for a side-by-side trial. Set both `HOTROD_PI_DIR` and `PI_CODING_AGENT_DIR` to the same new private directory in your terminals. Follow the [optional browser setup](client/README.md#optional-browser-check). Start the bridge from the repository root. To revert, exit Pi and the new bridge, then restart the previous bridge with its original profile and server. Existing v2 Large downloads stay valid.
+
 ## Measurements
+
+[Update 6](UPDATE6.md) records the current client checks. The rates below are historical measurements from the unchanged engine paths.
 
 One 16 GB AMD BC-250, CachyOS, RADV, v2 Large. The long test used the Studio Pi integration on Windows, High thinking and an indexed conversation. The portable client shares the index, plan recognition and projection logic. It uses standard Pi tools and a separate local bridge. The portable client and the Studio integration have different tool sets.
 

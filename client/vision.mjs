@@ -80,3 +80,40 @@ export function projectScreens(messages) {
       {type:"text", text:"[Fresh screenshot is byte-identical to the previous browser capture. Reuse that image.]"} : p)};
   });
 }
+
+// Short-lived view for the first browser inspection after a successful change.
+// Return the exact input on the next edit, on an incomplete group, or on error.
+export function reviewWindow(messages) {
+  if (!capture(messages.at(-1) ?? {}) || messages.at(-1).toolName !== "browser") return messages;
+  const u = messages.findLastIndex(m => m.role === "user");
+  if (u < 0 || messages.slice(0,u+1).some(hasImage)) return messages;
+  const seen = new Set(), changed = new Set();
+  let start = -1;
+  for (let i=u+1; i<messages.length;) {
+    const pos=i, a=messages[i++];
+    if (a.role !== "assistant" || a.stopReason !== "toolUse" || !Array.isArray(a.content)) return messages;
+    const calls=a.content.filter(p => p.type === "toolCall");
+    if (!calls.length) return messages;
+    for (const c of calls) {
+      const r=messages[i++];
+      if (!c.id || seen.has(c.id) || r?.role !== "toolResult" || r.isError !== false ||
+          r.toolName !== c.name || r.toolCallId !== c.id) return messages;
+      seen.add(c.id);
+      if (c.name === "browser") {
+        if (!changed.size || calls.length !== 1) return messages;
+        if (start < 0) start=pos;
+      } else if (hasImage(r)) return messages;
+      else if (c.name === "edit" || c.name === "write") {
+        const path=c.arguments?.path;
+        if (start >= 0 || typeof path !== "string" || !path || path.length>300 || changed.size>=32) return messages;
+        changed.add(path);
+      } else if (!["ls","read","grep","find"].includes(c.name)) return messages;
+    }
+  }
+  if (start < 0) return messages;
+  const user=messages[u];
+  const parts=typeof user.content === "string" ? [{type:"text",text:user.content}] : user.content;
+  if (!Array.isArray(parts)) return messages;
+  const note={type:"text",text:"[Temporary screenshot view. Earlier tool results omitted for this request. Changed paths: "+JSON.stringify([...changed])+"]"};
+  return [...messages.slice(0,u), {...user,content:[...parts,note]}, ...messages.slice(start).map(recount)];
+}
